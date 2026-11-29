@@ -209,7 +209,7 @@
     "borderWords": {
       "vendor": [],
       "domain": [],
-      "reason": "This connector owns no word that core's border checks match today."
+      "reason": "Core's border checks treat LLM provider names as host mechanism words that no pack declares; this connector owns no other word."
     }
   }
 }
