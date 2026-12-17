@@ -2,17 +2,14 @@
 //
 // The Anthropic connector ships a `uiSurface:"schema-config"` declaration
 // (cinatra#782) so the host renders its setup page from DATA with NO rebuild —
-// retiring the bundled-react settings/setup pages. These tests prove the
-// declared `cinatra.configSchema` passes the PUBLIC validation path: the SAME
-// fail-closed `validateConfigSchema` the repo's `extension-kind-gate.mjs` runs
-// in CI (the rules-only port of the host's `parseSchemaConfig`).
+// retiring the bundled-react settings/setup pages. These tests pin the declared
+// `cinatra.configSchema` (the grammar itself is checked by cinatra's shared
+// conformance check).
 
 import { describe, expect, it } from "vitest";
 // The package.json is the manifest the host materializes; the configSchema under
 // `cinatra` is the exact data the renderer parses.
 import pkg from "../../package.json" with { type: "json" };
-// The repo's standalone, zero-dependency validator (the kind-gate's public path).
-import { validateConfigSchema } from "../../extension-kind-gate.mjs";
 import { CLAUDE_MODELS } from "../index";
 
 const configSchema = (pkg as { cinatra?: { configSchema?: unknown } }).cinatra
@@ -32,21 +29,6 @@ describe("anthropic-connector cinatra.configSchema", () => {
     // (see register-ui-actions.test.ts — the read is manage-gated and returns
     // only the persisted defaultModel, never the apiKey).
     expect((configSchema as { hydrateAction?: string }).hydrateAction).toBe("currentConfig");
-  });
-
-  it("rejects a malformed root hydrateAction declaration (fail-closed, same grammar as every actionId)", () => {
-    const base = { fields: [{ kind: "text", key: "k", label: "K" }] };
-    expect(validateConfigSchema({ ...base, hydrateAction: "currentConfig" })).toEqual([]);
-    for (const bad of ["", "1bad", "../x", 42, {}]) {
-      expect(
-        validateConfigSchema({ ...base, hydrateAction: bad }),
-        `expected hydrateAction ${JSON.stringify(bad)} to be rejected`,
-      ).toContain('configSchema: "hydrateAction" must be a valid actionId string');
-    }
-  });
-
-  it("the declared configSchema parses with ZERO validation errors", () => {
-    expect(validateConfigSchema(configSchema)).toEqual([]);
   });
 
   it("covers every setup element the API-key connection needs", () => {
@@ -96,95 +78,6 @@ describe("anthropic-connector cinatra.configSchema", () => {
     expect(variantNames).toEqual(
       expect.arrayContaining(["saved", "cleared", "error"]),
     );
-  });
-
-  describe("validateConfigSchema stays fail-closed", () => {
-    const wrap = (field: Record<string, unknown>) => ({ fields: [field] });
-
-    it("rejects a select defaultValue not among the options", () => {
-      expect(
-        validateConfigSchema(
-          wrap({
-            kind: "select",
-            key: "defaultModel",
-            label: "Default model",
-            defaultValue: "nope",
-            options: [{ value: "claude-opus-4", label: "Opus 4" }],
-          }),
-        ).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it("rejects an advisory with an invalid tone", () => {
-      expect(
-        validateConfigSchema(
-          wrap({ kind: "advisory", label: "Note", tone: "fuchsia" }),
-        ).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it("rejects an UNKNOWN key on a field (no executable/HTML carrier smuggled in)", () => {
-      for (const evil of ["html", "onClick", "render", "component", "script"]) {
-        const errs = validateConfigSchema(
-          wrap({ kind: "secret", key: "apiKey", label: "Key", [evil]: "<script>x</script>" }),
-        );
-        expect(errs.length, `expected ${evil} to be rejected`).toBeGreaterThan(0);
-      }
-    });
-
-    // ---- tabs (cinatra#1102 grouping) ----
-
-    it("rejects tabs that is not an array", () => {
-      expect(validateConfigSchema({ fields: [{ kind: "text", key: "a", label: "A" }], tabs: "nope" }).length).toBeGreaterThan(0);
-    });
-
-    it("rejects a duplicate tab id", () => {
-      const errs = validateConfigSchema({
-        fields: [{ kind: "text", key: "a", label: "A" }],
-        tabs: [
-          { id: "skills", label: "Skills", fields: [{ kind: "boolean", key: "b1", label: "B1" }] },
-          { id: "skills", label: "Skills Again", fields: [{ kind: "boolean", key: "b2", label: "B2" }] },
-        ],
-      });
-      expect(errs.length).toBeGreaterThan(0);
-    });
-
-    it("rejects an UNKNOWN key on a tab (no executable/HTML carrier smuggled in)", () => {
-      const errs = validateConfigSchema({
-        fields: [{ kind: "text", key: "a", label: "A" }],
-        tabs: [{ id: "skills", label: "Skills", fields: [{ kind: "boolean", key: "b1", label: "B1" }], onClick: "x" }],
-      });
-      expect(errs.length).toBeGreaterThan(0);
-    });
-
-    it("rejects a tab with an empty fields array", () => {
-      const errs = validateConfigSchema({
-        fields: [{ kind: "text", key: "a", label: "A" }],
-        tabs: [{ id: "help", label: "Help", fields: [] }],
-      });
-      expect(errs.length).toBeGreaterThan(0);
-    });
-
-    it("rejects a field key duplicated ACROSS the base fields and a tab (one flat submit namespace)", () => {
-      const errs = validateConfigSchema({
-        fields: [{ kind: "text", key: "dup", label: "A" }],
-        tabs: [{ id: "skills", label: "Skills", fields: [{ kind: "boolean", key: "dup", label: "B" }] }],
-      });
-      expect(errs.length).toBeGreaterThan(0);
-    });
-
-    it("accepts the boolean/dynamic-select-options/number/free-list kinds cinatra#782 added", () => {
-      expect(
-        validateConfigSchema({
-          fields: [
-            { kind: "boolean", key: "b", label: "B", defaultValue: false },
-            { kind: "number", key: "n", label: "N", min: 0, max: 10, step: 1, defaultValue: 5 },
-            { kind: "free-list", key: "f", label: "F" },
-            { kind: "dynamic-select-options", key: "d", label: "D", optionsAction: "listOptions" },
-          ],
-        }),
-      ).toEqual([]);
-    });
   });
 
   describe("tabs — Skills + Help (cinatra-ai/cinatra#44)", () => {
