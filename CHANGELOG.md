@@ -5,7 +5,7 @@ All notable changes to this connector are documented here. The format follows
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## 0.1.6
-- Added: the `cinatra.llmProvider` block declares `skillDeliveryTransport: "provider_container"`, the transport this connector's skills reach the model through. It equals the mapping core applies today, so behaviour does not change. The declaration needs SDK ABI 2.10.0, so `sdkAbiRange` is now `^2.10.0` (cinatra#5112).
+- Added: the `cinatra.llmProvider` block declares `skillDeliveryTransport: "provider_container"`, the transport this connector's skills reach the model through. It equals the mapping core applies today, so behaviour does not change. The declaration needs SDK ABI 2.10.0, so `sdkAbiRange` is now `^2.10.0`.
 
 ## 0.1.3
 - Converted the connector to the schema-config surface: configuration renders from a declared config schema instead of a custom React page, configuring fully at runtime with no image rebuild.
