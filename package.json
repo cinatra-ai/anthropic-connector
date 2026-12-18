@@ -1,6 +1,6 @@
 {
   "name": "@cinatra-ai/anthropic-connector",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "license": "Apache-2.0",
   "type": "module",
   "files": [
@@ -63,7 +63,7 @@
       "capabilities",
       "ui"
     ],
-    "sdkAbiRange": "^2",
+    "sdkAbiRange": "^2.10.0",
     "providerConfigKey": "cinatra-anthropic",
     "llmProvider": {
       "abiVersion": 2,
@@ -83,7 +83,8 @@
         ]
       },
       "defaultCapable": true,
-      "wizardEligible": true
+      "wizardEligible": true,
+      "skillDeliveryTransport": "provider_container"
     },
     "uiSurface": "schema-config",
     "configSchema": {
