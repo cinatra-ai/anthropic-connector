@@ -12,3 +12,4 @@ Connect your Anthropic account so Cinatra agents can run on Claude. Once you bri
 - Choose the default Claude model used across the workspace
 - Let Claude reach Cinatra's tools through native MCP or a function-tools fallback
 - Cut token cost on long, repeated prompts with prompt caching
+- Read chat and agent attachments (PDF, plain text, Markdown, CSV, JSON and images up to 32 MB) as Anthropic files

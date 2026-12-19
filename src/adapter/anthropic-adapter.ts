@@ -32,6 +32,7 @@ import type {
   LlmBatchV2SubmitResult,
   LlmBatchV2State,
   LlmBatchV2Outcome,
+  LlmAttachmentInputSurface,
 } from "@cinatra-ai/sdk-extensions/llm-provider-adapter-contract";
 // Guarded native attachment emission.
 import {
@@ -90,6 +91,35 @@ const FILES_API_BETA = "files-api-2025-04-14" as const;
 // is issued.
 const CODE_EXECUTION_BETA = "code-execution-2025-08-25" as const;
 const SKILLS_BETA = "skills-2025-10-02" as const;
+
+/**
+ * The files a chat or agent attachment may hand to Anthropic as the provider's
+ * own file reference, stated by the adapter so the host needs no rule of its
+ * own (cinatra-ai/cinatra#5113). Plain data, checked by the host with
+ * `validateLlmAttachmentInput`: model ids that start with `claude` take PDF,
+ * plain text, Markdown, CSV and JSON files and every `image/...` type, up to 32
+ * MB each. The host hands each such file back labelled `anthropic_document`,
+ * the label this adapter selects resolved attachments by. The host may reuse an
+ * uploaded file's reference for six hours.
+ */
+export const ANTHROPIC_ATTACHMENT_INPUT: LlmAttachmentInputSurface = {
+  rules: [
+    {
+      modelPrefixes: ["claude"],
+      mimeTypes: [
+        "application/pdf",
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+        "application/json",
+        "image/",
+      ],
+      maxBytes: 32 * 1024 * 1024,
+      nativeKind: "anthropic_document",
+      cacheTtlMs: 6 * 60 * 60 * 1000,
+    },
+  ],
+};
 const CONTAINER_SKILLS_BETAS = [
   CODE_EXECUTION_BETA,
   SKILLS_BETA,
@@ -474,6 +504,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
   return {
     provider: "anthropic",
     defaultModel: model,
+
+    // The attachment input this provider accepts, stated by the adapter so the
+    // host needs no rule of its own (cinatra-ai/cinatra#5113). Plain data; a host
+    // below SDK ABI 2.11.0 does not read it and applies its own, equal rules.
+    attachmentInput: ANTHROPIC_ATTACHMENT_INPUT,
 
     // -----------------------------------------------------------------------
     // generate — non-streaming, with optional multi-step tool loop
