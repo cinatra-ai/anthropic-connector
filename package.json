@@ -212,6 +212,7 @@
       "domain": [],
       "reason": "This connector owns no word that core's border checks match today."
     },
-    "mcpPrimitivePrefixes": ["anthropic_"]
+    "mcpPrimitivePrefixes": ["anthropic_"],
+    "connectionKeys": ["claude"]
   }
 }
