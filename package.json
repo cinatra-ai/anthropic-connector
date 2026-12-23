@@ -64,6 +64,7 @@
       "ui"
     ],
     "sdkAbiRange": "^2.10.0",
+    "serverExternalPackages": ["@anthropic-ai/sdk"],
     "providerConfigKey": "cinatra-anthropic",
     "llmProvider": {
       "abiVersion": 2,
