@@ -5,7 +5,7 @@ All notable changes to this connector are documented here. The format follows
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## 0.1.8
-- Added: the connector states the price of `claude-opus-4` through `readPricing`: input, output and cached input per million tokens, and the batch multiplier. The numbers are those of core's own price table; a host that reads the statement uses it after a price a person entered and before its price list. A host that does not read it keeps its own prices.
+- Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
 
 ## 0.1.7
 - Added: the provider adapter states `attachmentInput`, the files a chat or agent attachment may hand to Anthropic as a provider file: for models whose id starts with `claude`, PDF, plain text, Markdown, CSV, JSON and image files up to 32 MB, with the label `anthropic_document` and a six-hour reuse of an uploaded file. It equals the rule the host applies today, so behaviour does not change; a host below SDK ABI 2.11.0 does not read it and keeps its own rule.

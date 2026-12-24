@@ -5,18 +5,19 @@
 
 import { describe, expect, it } from "vitest";
 
+import manifest from "../../package.json";
 import { CLAUDE_MODELS } from "../index";
 import { register } from "../register";
 
-// model, input, output, cached input (USD per million tokens), batch multiplier, as of
-const PINNED = [["claude-opus-4", 15, 75, 1.5, 0.5, "2026-06-08"]] as const;
-
-const RATE_FIELDS = [
-  "inputPerMillion",
-  "outputPerMillion",
-  "cachedInputPerMillion",
-  "perImageUsd",
-  "batchMultiplier",
+// Every model the connector offers. Each states the batch multiplier and nothing
+// else: the text price comes from the price list.
+const PINNED = [
+  "claude-opus-4-7",
+  "claude-opus-4",
+  "claude-sonnet-4-6",
+  "claude-haiku-4-5-20251001",
+  "claude-3-7-sonnet-latest",
+  "claude-3-5-haiku-latest",
 ];
 
 type Price = Record<string, unknown> & { model: string; asOf: string };
@@ -46,46 +47,29 @@ function statedPrices(): () => Price[] {
 }
 
 describe("readPricing: the prices this connector states", () => {
-  it("states exactly the pinned rates", () => {
-    expect(statedPrices()()).toEqual(
-      PINNED.map(([model, inputPerMillion, outputPerMillion, cachedInputPerMillion, batchMultiplier, asOf]) => ({
-        model,
-        inputPerMillion,
-        outputPerMillion,
-        cachedInputPerMillion,
-        batchMultiplier,
-        asOf,
-      })),
-    );
+  it("states exactly the batch multiplier 0.5 for the pinned models", () => {
+    expect(statedPrices()()).toEqual(PINNED.map((model) => ({ model, batchMultiplier: 0.5, asOf: "2026-08-09" })));
   });
 
-  it("states only models the connector offers", () => {
-    const offered: readonly string[] = CLAUDE_MODELS;
-    for (const { model } of statedPrices()()) expect(offered).toContain(model);
-  });
-
-  it("gives entries core accepts: known fields, positive finite numbers, a date, one entry per model", () => {
-    const prices = statedPrices()();
-    expect(prices.length).toBeGreaterThan(0);
-    expect(new Set(prices.map((price) => price.model)).size).toBe(prices.length);
-    for (const { model, asOf, ...rates } of prices) {
-      expect(model).not.toBe("");
-      expect(Number.isNaN(Date.parse(asOf))).toBe(false);
-      for (const [field, value] of Object.entries(rates)) {
-        expect(RATE_FIELDS).toContain(field);
-        expect(typeof value === "number" && Number.isFinite(value) && value > 0).toBe(true);
-      }
-      // Core prices a text call only from an entry that has both rates.
-      if (rates.outputPerMillion !== undefined) expect(rates.inputPerMillion).toBeDefined();
-      if (rates.batchMultiplier !== undefined) expect(rates.batchMultiplier).toBeLessThanOrEqual(1);
+  it("states no text rate, so the price list stays in charge of the text price", () => {
+    for (const entry of statedPrices()()) {
+      expect(Object.keys(entry).sort()).toEqual(["asOf", "batchMultiplier", "model"]);
     }
   });
 
-  it("answers a fresh copy, so one reader cannot change what the next one gets", () => {
+  it("states every model the picker or the manifest offers, once", () => {
+    const offered: readonly string[] = [...new Set<string>([...CLAUDE_MODELS, ...manifest.cinatra.llmProvider.models.allowed])];
+    const stated = statedPrices()().map((price) => price.model);
+    expect(new Set(stated).size).toBe(stated.length);
+    expect([...stated].sort()).toEqual([...offered].sort());
+  });
+
+  it("answers new objects on every read, so one reader cannot change what the next one gets", () => {
     const read = statedPrices();
     const first = read();
-    first[0].inputPerMillion = 999;
+    first[0].batchMultiplier = 9;
     first.length = 0;
-    expect(read()[0].inputPerMillion).toBe(PINNED[0][1]);
+    expect(read()).toHaveLength(PINNED.length);
+    expect(read()[0].batchMultiplier).toBe(0.5);
   });
 });

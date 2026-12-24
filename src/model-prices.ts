@@ -1,26 +1,36 @@
-// The prices this connector states for its models: `readPricing` on its
-// `llm-provider-surface` (cinatra-ai/cinatra#5066). US dollars per million
-// tokens; `batchMultiplier` is the share of the synchronous rate that
-// asynchronous batch work costs. A static statement: no network call, no
-// credential, no schedule.
+// What this connector states about its models' prices: `readPricing` on its
+// `llm-provider-surface` (cinatra-ai/cinatra#5066). Only what a price list does
+// not carry: asynchronous batch work costs half the synchronous rate
+// (`batchMultiplier`). No text price is stated, so core takes it from a price a
+// person entered or from its price list. A static statement: no network call,
+// no credential, no schedule.
 //
-// The numbers are those of core's own price tables
-// (packages/metric-cost-api/src/pricing/index.ts) at core commit 4cab770f4.
-// `asOf` is the day core's table last wrote the row; it is not a new reading of
-// the provider's price page.
-//
-// A model core's table has no price for is left out: core then reads its price
-// list for it.
+// The multiplier is the one in core's own batch table
+// (packages/metric-cost-api/src/pricing/index.ts) at core commit 4cab770f4, and
+// `asOf` is the day core's table last wrote it. Core finds an entry by the exact
+// model id.
 
 import type { LlmProviderSurface } from "@cinatra-ai/sdk-extensions";
 
 type StatedPrices = ReturnType<NonNullable<LlmProviderSurface["readPricing"]>>;
 
-const PRICES: Readonly<StatedPrices> = [
-  { model: "claude-opus-4", inputPerMillion: 15, outputPerMillion: 75, cachedInputPerMillion: 1.5, batchMultiplier: 0.5, asOf: "2026-06-08" },
+const BATCH_MULTIPLIER = 0.5;
+const AS_OF = "2026-08-09";
+
+/**
+ * The picker's models and the manifest's allowed models; the test keeps this
+ * list in step with both.
+ */
+const MODELS = [
+  "claude-opus-4-7",
+  "claude-opus-4",
+  "claude-sonnet-4-6",
+  "claude-haiku-4-5-20251001",
+  "claude-3-7-sonnet-latest",
+  "claude-3-5-haiku-latest",
 ];
 
-/** A fresh copy on every read, so a reader cannot change what the next one gets. */
+/** New objects on every read, so a reader cannot change what the next one gets. */
 export function readAnthropicModelPrices(): StatedPrices {
-  return PRICES.map((price) => ({ ...price }));
+  return MODELS.map((model) => ({ model, batchMultiplier: BATCH_MULTIPLIER, asOf: AS_OF }));
 }
