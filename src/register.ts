@@ -51,6 +51,7 @@ import { getAnthropicLoggingSettings, writeAnthropicLogFile } from "./telemetry"
 // cinatra.llmProvider ABI v2 native-skills probe (cinatra-ai/cinatra#2093).
 import { probeNativeSkills } from "./native-skills-probe";
 import { ANTHROPIC_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
+import { readAnthropicModelPrices } from "./model-prices";
 
 import {
   registerAnthropicConnector,
@@ -250,6 +251,8 @@ export function register(ctx: ExtensionHostContext): void {
       saveAPISettings: (input: { apiKey: string }) => saveAnthropicAPISettings(input),
       clearAPISettings: () => clearAnthropicAPISettings(),
       models: CLAUDE_MODELS,
+      // The prices this connector states for its models (cinatra#5066).
+      readPricing: () => readAnthropicModelPrices(),
       // Logging authority cutover (cinatra#1715 D2, core PR #1969): the host's
       // packages/llm resolves the anthropic request-log writer + its settings
       // reader through this surface (mirroring openai/gemini) instead of an
