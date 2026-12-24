@@ -4,6 +4,9 @@ All notable changes to this connector are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.8
+- Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
+
 ## 0.1.7
 - Added: the provider adapter states `attachmentInput`, the files a chat or agent attachment may hand to Anthropic as a provider file: for models whose id starts with `claude`, PDF, plain text, Markdown, CSV, JSON and image files up to 32 MB, with the label `anthropic_document` and a six-hour reuse of an uploaded file. It equals the rule the host applies today, so behaviour does not change; a host below SDK ABI 2.11.0 does not read it and keeps its own rule.
 
