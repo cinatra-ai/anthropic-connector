@@ -107,17 +107,27 @@ afterEach(() => {
 const WRITE_ACTIONS = [
   {
     actionId: "saveConnection",
+    submitted: "a key and a model",
     input: { apiKey: API_KEY, defaultModel: "claude-opus-4-7" },
     writes: ["nango.importNangoConnection", "nango.saveNangoConnectionRecord", "config.write"],
   },
+  // The form sends a blank key when the person leaves the saved one alone. That
+  // road writes the model only, in a branch of its own.
+  {
+    actionId: "saveConnection",
+    submitted: "a model and no key",
+    input: { defaultModel: "claude-opus-4-7" },
+    writes: ["config.write"],
+  },
   {
     actionId: "clearConnection",
+    submitted: "nothing",
     input: {},
     writes: ["config.write", "config.delete", "nango.deleteNangoConnection"],
   },
 ];
 
-describe.each(WRITE_ACTIONS)("$actionId runs behind the host's manage guard", ({ actionId, input, writes }) => {
+describe.each(WRITE_ACTIONS)("$actionId with $submitted runs behind the host's manage guard", ({ actionId, input, writes }) => {
   it("rejects with the guard's error and touches nothing when the guard denies", async () => {
     const handler = registeredHandler(actionId, "denies");
     await expect(handler(input)).rejects.toThrow(DENIED);
