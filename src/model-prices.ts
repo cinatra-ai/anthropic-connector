@@ -10,9 +10,10 @@
 // `asOf` is the day core's table last wrote it. Core finds an entry by the exact
 // model id.
 
-import type { LlmProviderSurface } from "@cinatra-ai/sdk-extensions";
-
-type StatedPrices = ReturnType<NonNullable<LlmProviderSurface["readPricing"]>>;
+// Declared here and not taken from the SDK's surface type: `readPricing` is a
+// member of that type since SDK 2.13.0 only, and the declared `sdkAbiRange`
+// starts below it.
+type StatedBatchRate = { model: string; batchMultiplier: number; asOf: string };
 
 const BATCH_MULTIPLIER = 0.5;
 const AS_OF = "2026-08-09";
@@ -31,6 +32,6 @@ const MODELS = [
 ];
 
 /** New objects on every read, so a reader cannot change what the next one gets. */
-export function readAnthropicModelPrices(): StatedPrices {
+export function readAnthropicModelPrices(): StatedBatchRate[] {
   return MODELS.map((model) => ({ model, batchMultiplier: BATCH_MULTIPLIER, asOf: AS_OF }));
 }

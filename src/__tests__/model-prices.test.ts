@@ -3,6 +3,7 @@
 // reads it: from the surface that register(ctx) publishes. The table below is
 // the pin: an accidental edit of a price fails this file.
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import manifest from "../../package.json";
@@ -71,5 +72,11 @@ describe("readPricing: the prices this connector states", () => {
     first.length = 0;
     expect(read()).toHaveLength(PINNED.length);
     expect(read()[0].batchMultiplier).toBe(0.5);
+  });
+
+  // CI skips the type check here, so this pins what keeps the file valid on a
+  // host SDK older than the `readPricing` member.
+  it("takes no type from the host SDK", () => {
+    expect(readFileSync(new URL("../model-prices.ts", import.meta.url), "utf8")).not.toContain("@cinatra-ai/");
   });
 });
