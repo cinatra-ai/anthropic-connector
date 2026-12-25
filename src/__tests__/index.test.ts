@@ -127,7 +127,7 @@ describe("getConfiguredAnthropicConnection — pointer-gated read (finding 1)", 
       credentials: { apiKey: "sk-ant-live" },
     });
     await expect(getConfiguredAnthropicConnection()).resolves.toMatchObject({ apiKey: "sk-ant-live" });
-    expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1");
+    expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1", undefined);
   });
 
   it("falls back to the legacy DB row when there is no Nango pointer", async () => {

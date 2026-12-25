@@ -40,7 +40,7 @@ vi.mock("../index", () => ({
   ],
 }));
 
-import { register, DECLARED_DEFAULT_MODEL } from "../register";
+import { register } from "../register";
 import { _resetAnthropicDepsForTests } from "../deps";
 import pkg from "../../package.json" with { type: "json" };
 
@@ -101,6 +101,7 @@ describe("anthropic-connector register(ctx) — schema-config named actions", ()
         "connectionServiceReady",
         "connectionStatus",
         "currentConfig",
+        "listModels",
         "saveConnection",
         "skillsCapabilityReady",
         "saveSkills",
@@ -164,17 +165,6 @@ describe("anthropic-connector register(ctx) — schema-config named actions", ()
     expect(out).not.toHaveProperty("apiKey");
   });
 
-  it("currentConfig hydrates NOTHING when no model is persisted or the stored value is unknown", async () => {
-    const { ctx, uiActions } = makeCtx({
-      "@cinatra-ai/host:extension-action-guard": { require: vi.fn(async () => {}) },
-    });
-    register(ctx);
-    mocks.getPersistedDefaultClaudeModel.mockReturnValue(undefined);
-    expect(await actionById(uiActions, "currentConfig").handler({})).toEqual({});
-    mocks.getPersistedDefaultClaudeModel.mockReturnValue("claude-retired-model");
-    expect(await actionById(uiActions, "currentConfig").handler({})).toEqual({});
-  });
-
   it("saveConnection FAILS CLOSED when the action-guard service is missing (no write runs)", async () => {
     const { ctx, uiActions } = makeCtx({}); // no guard
     register(ctx);
@@ -184,76 +174,18 @@ describe("anthropic-connector register(ctx) — schema-config named actions", ()
     expect(mocks.saveAnthropicAPISettings).not.toHaveBeenCalled();
   });
 
-  it("saveConnection persists the key + model after the manage gate passes", async () => {
+  it("saveConnection persists a trimmed key after the manage gate passes, and no blank one", async () => {
     const require = vi.fn(async () => {});
     const { ctx, uiActions } = makeCtx({
       "@cinatra-ai/host:extension-action-guard": { require },
     });
     register(ctx);
-    const r = await actionById(uiActions, "saveConnection").handler({
-      apiKey: "  sk-ant-xyz  ",
-      defaultModel: "claude-opus-4",
-    });
+    const save = actionById(uiActions, "saveConnection").handler;
+    expect(await save({ apiKey: "  sk-ant-xyz  " })).toEqual({ banner: "saved" });
     expect(require).toHaveBeenCalledWith("@cinatra-ai/anthropic-connector", "manage");
     expect(mocks.saveAnthropicAPISettings).toHaveBeenCalledWith({ apiKey: "sk-ant-xyz" });
-    expect(mocks.saveDefaultClaudeModel).toHaveBeenCalledWith("claude-opus-4");
-    expect(r).toEqual({ banner: "saved" });
-  });
-
-  it("saveConnection KEEPS the persisted model when the submission is the DECLARED DEFAULT over a different stored choice (no clobber)", async () => {
-    // The un-prepopulated schema-config form submits the declared default even
-    // when the admin previously chose a different model — must not overwrite.
-    mocks.getPersistedDefaultClaudeModel.mockReturnValue("claude-opus-4-7");
-    const { ctx, uiActions } = makeCtx({
-      "@cinatra-ai/host:extension-action-guard": { require: vi.fn(async () => {}) },
-    });
-    register(ctx);
-    await actionById(uiActions, "saveConnection").handler({
-      apiKey: "sk-ant-xyz",
-      defaultModel: DECLARED_DEFAULT_MODEL,
-    });
-    expect(mocks.saveAnthropicAPISettings).toHaveBeenCalledWith({ apiKey: "sk-ant-xyz" });
-    expect(mocks.saveDefaultClaudeModel).not.toHaveBeenCalled();
-  });
-
-  it("saveConnection APPLIES the declared default on a first-time save (no stored model)", async () => {
-    mocks.getPersistedDefaultClaudeModel.mockReturnValue(undefined);
-    const { ctx, uiActions } = makeCtx({
-      "@cinatra-ai/host:extension-action-guard": { require: vi.fn(async () => {}) },
-    });
-    register(ctx);
-    await actionById(uiActions, "saveConnection").handler({
-      apiKey: "sk-ant-xyz",
-      defaultModel: DECLARED_DEFAULT_MODEL,
-    });
-    expect(mocks.saveDefaultClaudeModel).toHaveBeenCalledWith(DECLARED_DEFAULT_MODEL);
-  });
-
-  it("saveConnection APPLIES a non-default model even when a different one is stored (explicit choice)", async () => {
-    mocks.getPersistedDefaultClaudeModel.mockReturnValue("claude-opus-4-7");
-    const { ctx, uiActions } = makeCtx({
-      "@cinatra-ai/host:extension-action-guard": { require: vi.fn(async () => {}) },
-    });
-    register(ctx);
-    await actionById(uiActions, "saveConnection").handler({ defaultModel: "claude-opus-4" });
-    expect(mocks.saveDefaultClaudeModel).toHaveBeenCalledWith("claude-opus-4");
-  });
-
-  it("DECLARED_DEFAULT_MODEL mirrors the manifest's declared defaultValue", () => {
-    const fields = (
-      pkg as { cinatra: { configSchema: { fields: Array<Record<string, unknown>> } } }
-    ).cinatra.configSchema.fields;
-    const select = fields.find((f) => f.kind === "select" && f.key === "defaultModel");
-    expect(select?.defaultValue).toBe(DECLARED_DEFAULT_MODEL);
-  });
-
-  it("saveConnection treats a blank apiKey as ABSENT (no overwrite) and ignores an unknown model", async () => {
-    const { ctx, uiActions } = makeCtx({
-      "@cinatra-ai/host:extension-action-guard": { require: vi.fn(async () => {}) },
-    });
-    register(ctx);
-    await actionById(uiActions, "saveConnection").handler({ apiKey: "   ", defaultModel: "gpt-5" });
-    expect(mocks.saveAnthropicAPISettings).not.toHaveBeenCalled();
+    expect(await save({ apiKey: "   " })).toEqual({ banner: "saved" });
+    expect(mocks.saveAnthropicAPISettings).toHaveBeenCalledTimes(1);
     expect(mocks.saveDefaultClaudeModel).not.toHaveBeenCalled();
   });
 
