@@ -95,6 +95,13 @@ function listeners() {
   };
 }
 
+/** A promise and the function that fulfils it. */
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open };
+}
+
 const defaultModel = async () => (await createAdapter())!.defaultModel;
 
 /** Load the connector as a newly started process does: nothing read yet. */
@@ -294,6 +301,20 @@ describe("the default model of a connection without a chosen model", () => {
     expect(listReads).toEqual(["made-up-key", "other-made-up-key"]);
   });
 
+  it("is found by the read of the select too, which is the only one", async () => {
+    listed = "unreadable";
+    await defaultModel();
+    listed = NEWER;
+    const { options } = (await uiAction("listModels")) as { options: Array<{ label: string }> };
+    expect(options[0].label).toContain("claude-opus-9-1");
+    expect(await defaultModel()).toBe("claude-opus-9-1");
+    expect(listReads).toHaveLength(2);
+    await startProcess();
+    await uiAction("listModels");
+    await defaultModel();
+    expect(listReads).toHaveLength(3);
+  });
+
   it("is not asked for without a key", async () => {
     apiKey = undefined;
     expect(await createAdapter()).toBeNull();
@@ -340,6 +361,17 @@ describe("a chosen model", () => {
     expect(await uiAction("saveConnection", {})).toEqual({ banner: "saved" });
     expect(settings.defaultModel).toBe("claude-sonnet-4-6");
     expect(listReads).toEqual([]);
+  });
+
+  it("is not made when the key is replaced while its list is read", async () => {
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" });
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    apiKey = "other-made-up-key";
+    open();
+    expect(await saved).toEqual({ banner: "error", message: expect.stringContaining("replaced meanwhile") });
+    expect(settings).not.toHaveProperty("defaultModel");
   });
 
   it("is not changed, and the save says so, when the list cannot be read", async () => {
@@ -394,12 +426,12 @@ describe("effort and output limit of a call", () => {
 
   it("are the same for native MCP, a stream and a file input", async () => {
     const adapter = (await createAdapter())!;
-    const tools = [{ type: "mcp", server_label: "m", server_url: "https://mcp.example.com" }] as never;
+    const tools = [{ type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }] as never;
     await adapter.generate({ system: "s", prompt: "u", maxTokens: 80, tools });
     await adapter.stream({ system: "s", messages: [], maxTokens: 80, ...listeners() });
     await adapter.generateWithFileInput!({ system: "s", prompt: "u", fileId: "file_1", maxTokens: 80 });
     expect(requests).toHaveLength(3);
-    expect(requests[0]).toHaveProperty("mcp_servers");
+    expect(requests[0].mcp_servers).toMatchObject([{ name: "m", url: "https://mcp.example.com" }]);
     for (const body of requests) {
       expect(body).toMatchObject({
         model: "claude-opus-5-6",
@@ -460,7 +492,9 @@ describe("an answer that did not end by itself", () => {
 
   describe("because its turn was paused", () => {
     const paused = message([text("half")], "pause_turn");
-    const native = [{ type: "mcp", server_label: "m", server_url: "https://mcp.example.com" }] as never;
+    /** What the next step adds to the conversation. */
+    const said = { role: "assistant", content: paused.content };
+    const native = [{ type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }] as never;
     /** Pauses the first turn and ends the second. */
     const resumed = (body: Record<string, unknown>) =>
       answerWith(requests.length === 1 ? paused : message([text("whole")]))(body);
@@ -476,6 +510,7 @@ describe("an answer that did not end by itself", () => {
         status: "completed",
       });
       expect(requests).toHaveLength(2);
+      expect(requests[1].messages).toEqual([...(requests[0].messages as unknown[]), said]);
       answer = answerWith(paused);
       expect(await adapter.generate({ system: "s", prompt: "u", tools: given })).toMatchObject({
         text: "half",
@@ -495,6 +530,7 @@ describe("an answer that did not end by itself", () => {
       expect(heard.onTextDelta.mock.calls).toEqual([["half"], ["whole"]]);
       expect(heard.onError).not.toHaveBeenCalled();
       expect(requests).toHaveLength(2);
+      expect(requests[1].messages).toEqual([...(requests[0].messages as unknown[]), said]);
       answer = answerWith(paused);
       await adapter.stream({ system: "s", messages: [], tools: given, maxSteps: 2, ...heard });
       expect(heard.onError).toHaveBeenCalledTimes(1);
@@ -557,7 +593,7 @@ describe("an answer in a JSON format", () => {
 it("a model the provider no longer offers is an error with status 404, also with native MCP and only once", async () => {
   answer = () => json({ type: "error", error: { type: "not_found_error", message: "model: gone" } }, 404);
   const adapter = (await createAdapter())!;
-  const tools = [{ type: "mcp", server_label: "m", server_url: "https://mcp.example.com" }] as never;
+  const tools = [{ type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }] as never;
   await expect(adapter.generate({ system: "s", prompt: "u" })).rejects.toMatchObject({ status: 404 });
   await expect(
     adapter.generate({ system: "s", prompt: "u", tools, capabilityRequired: "native_mcp" } as never),

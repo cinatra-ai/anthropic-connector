@@ -374,10 +374,9 @@ export function register(ctx: ExtensionHostContext): void {
       await requireManage();
       const connection = await getConfiguredAnthropicConnection();
       if (!connection) return { options: [] };
-      const [latest, listed] = await Promise.all([
-        latestClaudeModel(connection.apiKey),
-        listClaudeModels(connection.apiKey),
-      ]);
+      // This read also says which model is the latest.
+      const listed = await listClaudeModels(connection.apiKey);
+      const latest = await latestClaudeModel(connection.apiKey);
       const labels = new Map(listed.map(({ id, display_name }) => [id, display_name || id]));
       const chosen = getPersistedDefaultClaudeModel();
       if (chosen && !labels.has(chosen)) labels.set(chosen, chosen);
@@ -419,6 +418,13 @@ export function register(ctx: ExtensionHostContext): void {
             message: listed
               ? "The default model was not changed: this API key does not list that model."
               : "The default model was not changed: Anthropic's model list could not be read.",
+          };
+        }
+        // Another person can replace the key while its list is read.
+        if ((await getConfiguredAnthropicConnection())?.apiKey !== connection?.apiKey) {
+          return {
+            banner: "error",
+            message: "The default model was not changed: the API key was replaced meanwhile. Choose a model again.",
           };
         }
         saveDefaultClaudeModel(rawModel);
