@@ -42,7 +42,7 @@ let listGate: Promise<void>;
 let listReads: Array<string | null>;
 let requests: Array<Record<string, unknown>>;
 /** How the provider answers a message call. */
-let answer: (body: Record<string, unknown>) => Response;
+let answer: (body: Record<string, unknown>, path: string) => Response;
 let createAdapter: () => Promise<LlmProviderAdapter | null>;
 let surface: { getDefaultModel(): string; models: readonly string[] };
 let uiAction: (id: string, input?: unknown) => Promise<unknown>;
@@ -181,7 +181,7 @@ beforeEach(async () => {
     // Refuses a key that cannot be sent, as the real one does.
     new Headers(init?.headers);
     requests.push(JSON.parse(String(init?.body ?? "{}")));
-    return answer(requests[requests.length - 1]);
+    return answer(requests[requests.length - 1], new URL(String(input)).pathname);
   });
   await startProcess();
 });
@@ -631,6 +631,68 @@ describe("an answer in a JSON format", () => {
       text: null,
       status: "incomplete",
       incompleteReason: "schema_enforcement_failed",
+    });
+  });
+
+  describe("of batch work", () => {
+    const requestOf = (customId: string, over: Record<string, unknown> = {}) =>
+      ({ customId, messages: [{ role: "user", content: "u" }], ...over }) as never;
+
+    it("is asked for under the very id of the caller, whatever its form", async () => {
+      answer = () => json({ id: "b", processing_status: "in_progress" });
+      const ids = ["order", "json-order_1", "i".repeat(64)];
+      await (await createAdapter())!.batchV2!.submit({ requests: ids.map((id) => requestOf(id, { outputSchema })) });
+      expect(requests[0].requests).toEqual(
+        ids.map((custom_id) => ({
+          custom_id,
+          params: expect.objectContaining({ output_config: { effort: "medium", format: { type: "json_schema", schema: outputSchema } } }),
+        })),
+      );
+      // Such a request has no tools, so its answer is one text.
+      expect((requests[0].requests as Array<{ params: object }>)[0].params).not.toHaveProperty("tools");
+    });
+
+    it("is refused before anything is sent when two requests have the same id", async () => {
+      const submitted = (await createAdapter())!.batchV2!.submit({
+        requests: [requestOf("order", { outputSchema }), requestOf("other"), requestOf("order")],
+      });
+      await expect(submitted).rejects.toThrow('Two batch requests have the same id "order".');
+      expect(requests).toEqual([]);
+    });
+
+    it("is read from the row alone, and a row with odd content does not end the download", async () => {
+      const contents: Array<[string, unknown, string?]> = [
+        ["json", [text('{"a":1}')]],
+        ["unfit", [text("{}")], "schema_enforcement_failed"],
+        ["text", [text("one "), text("two")]],
+        ["no-list", "odd"],
+        ["nothing", null],
+        ["null-block", [null, text("rest")]],
+      ];
+      answer = (_body, path) =>
+        path.endsWith("/results")
+          ? new Response(
+              contents
+                .map(([custom_id, content, stop = "end_turn"]) =>
+                  JSON.stringify({ custom_id, result: { type: "succeeded", message: { ...message([], stop), content } } }),
+                )
+                .join("\n"),
+            )
+          : json({
+              id: "b",
+              processing_status: "ended",
+              results_url: "https://api.anthropic.com/v1/messages/batches/b/results",
+            });
+      const rows = await (await createAdapter())!.batchV2!.download("b");
+      expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual([
+        ["json", '{"a":1}'],
+        ["unfit", null],
+        ["text", "one two"],
+        ["no-list", null],
+        ["nothing", null],
+        ["null-block", "rest"],
+      ]);
+      expect(rows[1]).toMatchObject({ stopReason: "schema_enforcement_failed" });
     });
   });
 });
