@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 // The package.json is the manifest the host materializes; the configSchema under
 // `cinatra` is the exact data the renderer parses.
 import pkg from "../../package.json" with { type: "json" };
-import { CLAUDE_MODELS } from "../index";
+import { DECLARED_DEFAULT_CLAUDE_MODEL, LATEST_MODEL_OPTION } from "../model-rules";
 
 const configSchema = (pkg as { cinatra?: { configSchema?: unknown } }).cinatra
   ?.configSchema;
@@ -39,16 +39,10 @@ describe("anthropic-connector cinatra.configSchema", () => {
     // secret api key.
     expect(byKind("secret").map((f) => f.key)).toContain("apiKey");
 
-    // default-model select whose options EXACTLY mirror CLAUDE_MODELS, with a
-    // defaultValue that is one of them (so the picker never falls back to an
-    // unknown value).
-    const select = byKind("select").find((f) => f.key === "defaultModel");
-    expect(select).toBeDefined();
-    const optionValues = (select!.options as Array<{ value: string }>).map(
-      (o) => o.value,
-    );
-    expect(optionValues).toEqual([...CLAUDE_MODELS]);
-    expect(optionValues).toContain(select!.defaultValue);
+    // default-model select: its options come from the key's own model list, and an
+    // untouched form follows the latest model.
+    const select = byKind("dynamic-select-options").find((f) => f.key === "defaultModel");
+    expect(select).toMatchObject({ optionsAction: "listModels", defaultValue: LATEST_MODEL_OPTION });
 
     // status-probe + readiness advisory, both referencing registered probes.
     expect(byKind("status-probe")[0]?.actionId).toBe("connectionStatus");
@@ -78,6 +72,12 @@ describe("anthropic-connector cinatra.configSchema", () => {
     expect(variantNames).toEqual(
       expect.arrayContaining(["saved", "cleared", "error"]),
     );
+  });
+
+  it("declares the default model the connector itself declares, and allows it", () => {
+    const { models } = pkg.cinatra.llmProvider;
+    expect(models.default).toBe(DECLARED_DEFAULT_CLAUDE_MODEL);
+    expect(models.allowed).toContain(DECLARED_DEFAULT_CLAUDE_MODEL);
   });
 
   describe("tabs — Skills + Help (cinatra-ai/cinatra#44)", () => {

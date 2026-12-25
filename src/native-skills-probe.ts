@@ -30,6 +30,7 @@
  */
 
 import { getConfiguredAnthropicConnection, getMcpMode } from "./index";
+import { resolveClaudeDefaultModel } from "./latest-model";
 
 const ANTHROPIC_API_BASE = "https://api.anthropic.com";
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -90,6 +91,9 @@ export async function probeNativeSkills(input: {
     };
   }
 
+  // The model the calls of this connection use, so that the probe proves that one.
+  const model = await resolveClaudeDefaultModel(connection);
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
@@ -103,7 +107,7 @@ export async function probeNativeSkills(input: {
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        model: connection.defaultModel ?? "claude-sonnet-4-6",
+        model,
         // Smallest viable request: one token out, one word in. The point is
         // whether the API ACCEPTS the container.skills shape, not what Claude
         // says.

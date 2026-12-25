@@ -51,6 +51,8 @@ function port(name: string, members: Record<string, unknown>): Record<string, un
 /** Activate the connector on the fake host and return the registered handler. */
 function registeredHandler(actionId: string, guard: Guard): Handler {
   const services: Record<string, unknown> = {
+    "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
+    "@cinatra-ai/host:anthropic-connection": { readRowFromDatabase: () => ({ apiKey: API_KEY }) },
     "@cinatra-ai/host:connector-config": port("config", {
       read: (_key: string, fallback: unknown) => fallback,
       write: () => {},
@@ -96,7 +98,7 @@ function registeredHandler(actionId: string, guard: Guard): Handler {
 }
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", port("network", { fetch: async () => new Response("{}") }).fetch);
+  vi.stubGlobal("fetch", port("network", { fetch: async () => Response.json({ data: [{ id: "claude-opus-4-7" }] }) }).fetch);
 });
 
 afterEach(() => {

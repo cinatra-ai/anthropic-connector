@@ -10,7 +10,6 @@ import type {
   Tool,
   ToolUnion,
 } from "@anthropic-ai/sdk/resources/messages";
-import type { BetaMCPToolUseBlock } from "@anthropic-ai/sdk/resources/beta/messages";
 import type {
   LlmProviderAdapter,
   LlmTool,
@@ -41,6 +40,7 @@ import {
   resolvedAttachmentsPerMessage,
 } from "./adapter-floor";
 import { writeAnthropicLogFile } from "../telemetry";
+import { DECLARED_DEFAULT_CLAUDE_MODEL, effortFor, outputLimitFor } from "../model-rules";
 // Batch-v2 (cinatra#2396): the pure Message-Batches ⟷ neutral-contract mappers.
 import {
   toAnthropicBatchRequest,
@@ -76,15 +76,11 @@ export type AnthropicConnectionConfig = {
 const MAX_TOOL_RESULT_CHARS = 8000;
 
 /**
- * Last-resort fallback ONLY. The intended per-purpose/per-connector path is
- * `input.model` (caller override) ⟶ `config.defaultModel`
- * (admin-configured Claude model, incl. `claude-opus-4-7`) ⟶ this constant. This
- * literal is never the configured default; it exists solely so a request with no
- * caller model AND no stored connector default still resolves to a valid model.
- * Do NOT change this to Opus — that would silently promote Opus for unconfigured
- * callers (cost/behavior regression) and is not a per-purpose override.
+ * The longest output limit the SDK sends without streaming
+ * (https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration,
+ * "Long requests", read on 2026-12-25).
  */
-const ANTHROPIC_FALLBACK_MODEL = "claude-sonnet-4-6";
+const MAX_UNSTREAMED_TOKENS = 21_333;
 const MCP_CLIENT_BETA = "mcp-client-2025-11-20" as const;
 const FILES_API_BETA = "files-api-2025-04-14" as const;
 // Beta stack required alongside MCP_CLIENT_BETA when a container.skills request
@@ -457,6 +453,64 @@ async function executeTool(tool: LlmFunctionTool, args: Record<string, unknown>)
   }
 }
 
+/** The request fields that depend on the model or the caller: output limit, effort, answer format. */
+function modelSettings(
+  resolvedModel: string,
+  input: Pick<GenerateInput, "maxTokens" | "reasoningEffort" | "outputSchema">,
+) {
+  const effort = effortFor(resolvedModel, input.reasoningEffort);
+  const outputConfig = {
+    ...(effort ? { effort } : {}),
+    ...(input.outputSchema
+      ? { format: { type: "json_schema" as const, schema: input.outputSchema } }
+      : {}),
+  };
+  return {
+    max_tokens: outputLimitFor(resolvedModel, input.maxTokens),
+    ...(Object.keys(outputConfig).length > 0 ? { output_config: outputConfig } : {}),
+  };
+}
+
+type MessagesClient = {
+  create(body: never, options?: { signal: AbortSignal }): PromiseLike<unknown>;
+  stream(body: never, options?: { signal: AbortSignal }): { finalMessage(): Promise<unknown> };
+};
+
+/** One whole answer. The SDK refuses a large output limit without streaming, so such an answer is streamed and collected. */
+async function wholeMessage(
+  messages: MessagesClient,
+  body: { max_tokens: number },
+  signal?: AbortSignal,
+): Promise<Message> {
+  const options = signal ? { signal } : undefined;
+  return (await (body.max_tokens > MAX_UNSTREAMED_TOKENS
+    ? messages.stream(body as never, options).finalMessage()
+    : messages.create(body as never, options))) as Message;
+}
+
+/** The stop reasons of an answer that the model ended itself or that goes on in the next step. */
+const REGULAR_STOP_REASONS: readonly string[] = ["end_turn", "stop_sequence", "tool_use", "pause_turn"];
+
+/** How the provider ended an answer, and why when it ended it early. */
+function ending(message: unknown): { status: string; incompleteReason: string | null } {
+  const reason = (message as { stop_reason?: string | null } | undefined)?.stop_reason;
+  return reason && !REGULAR_STOP_REASONS.includes(reason)
+    ? { status: "incomplete", incompleteReason: reason }
+    : { status: "completed", incompleteReason: null };
+}
+
+/**
+ * The text of an answer in a JSON format: the last text block, because an earlier
+ * one can hold unfinished JSON; none when the provider says that the answer does
+ * not fit the schema.
+ *
+ * https://platform.claude.com/docs/en/models/opus-5-6/migration-guide, read on 2026-12-25.
+ */
+function jsonText(message: { stop_reason?: string | null; content: Array<{ type: string; text?: string }> }): string | null {
+  if (message.stop_reason === "schema_enforcement_failed") return null;
+  return message.content.filter((block) => block.type === "text").at(-1)?.text || null;
+}
+
 function extractTextFromMessage(message: { content: Array<{ type: string; text?: string }> }): string | null {
   for (const block of message.content) {
     if (block.type === "text" && block.text) {
@@ -494,7 +548,7 @@ function extractAnthropicUsage(response: unknown): LlmUsageData | undefined {
 
 export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig): LlmProviderAdapter {
   const client = createClient(config);
-  const model = config.defaultModel ?? ANTHROPIC_FALLBACK_MODEL;
+  const model = config.defaultModel || DECLARED_DEFAULT_CLAUDE_MODEL;
   // Default to native MCP: auth-token forwarding and loop correctness are
   // reliable on this path. Admins who explicitly
   // saved "function-tools" in the Claude connector administration will still use it.
@@ -514,7 +568,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
     // generate — non-streaming, with optional multi-step tool loop
     // -----------------------------------------------------------------------
     async generate(input: GenerateInput): Promise<LlmResponse> {
-      const resolvedModel = input.model ?? model;
+      const resolvedModel = input.model || model;
       const maxSteps = input.maxSteps ?? 1;
       const logLabel = input.logLabel ?? "anthropic-generate";
 
@@ -618,7 +672,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       // identical on the existing client.messages.* path.
       const needsFilesBeta = hasAnthropicDocuments(input.resolvedAttachments);
       let finalText: string | null = null;
-      let response: Awaited<ReturnType<typeof client.messages.create>> | undefined;
+      let response: Message | undefined;
       let nativeMcpFailed = false;
 
       if (useNativeMcp) {
@@ -695,7 +749,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             model: resolvedModel,
             system: buildSystemParam(input.system, promptCachingEnabled),
             messages,
-            max_tokens: input.maxTokens ?? 4096,
+            ...modelSettings(resolvedModel, { ...input, outputSchema: undefined }),
             tools: nativeTools,
             mcp_servers: mcpServersArray,
             ...containerParam,
@@ -707,28 +761,20 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           // Pass the raw body and let the writer redact.
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: nativeRequestBody });
 
-          // Use a local typed variable to avoid the Stream union in the shared response type
-          let nativeResponse: Awaited<ReturnType<typeof client.beta.messages.create>>;
+          let nativeResponse: Message;
           try {
-            nativeResponse = await client.beta.messages.create(
-              {
-                model: resolvedModel,
-                system: buildSystemParam(input.system, promptCachingEnabled) as Parameters<typeof client.beta.messages.create>[0]["system"],
-                messages,
-                max_tokens: input.maxTokens ?? 4096,
-                tools: nativeTools as never[],
-                mcp_servers: mcpServersArray,
-                ...containerParam,
-                betas: nativeBetas,
-              } as never,
-              input.signal ? { signal: input.signal } : undefined,
-            );
+            nativeResponse = await wholeMessage(client.beta.messages, nativeRequestBody, input.signal);
           } catch (apiError) {
             // When container skills are present the ONLY valid delivery is this
             // native beta path. The standard function-tools fallback has no
             // `container` param, so falling through would silently drop the
             // skills. Fail closed instead.
             if (hasContainerSkills) {
+              throw apiError;
+            }
+            // Not found says nothing about native MCP: the provider does not offer the
+            // model, or a file is gone. No other road can answer such a request.
+            if ((apiError as { status?: unknown } | null)?.status === 404) {
               throw apiError;
             }
             // llm-providers S1 (#1712) — native_mcp fail-closed hardening (AC3).
@@ -747,7 +793,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             break;
           }
           // Assign to outer response for usage extraction after the loop
-          response = nativeResponse as unknown as Awaited<ReturnType<typeof client.messages.create>>;
+          response = nativeResponse;
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: nativeResponse });
 
@@ -760,8 +806,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           }
 
           // Detect server-side MCP tool execution — these blocks need no host action.
-          const mcpToolUseBlocks = nativeResponse.content.filter(
-            (b): b is BetaMCPToolUseBlock => b.type === "mcp_tool_use"
+          const mcpToolUseBlocks = (nativeResponse.content as Array<{ type: string }>).filter(
+            (b) => b.type === "mcp_tool_use",
           );
 
           if (nativeResponse.stop_reason === "pause_turn") {
@@ -877,59 +923,14 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             model: resolvedModel,
             system: buildSystemParam(input.system, promptCachingEnabled),
             messages,
-            max_tokens: input.maxTokens ?? 4096,
+            ...modelSettings(resolvedModel, input),
             ...(toolDefs && toolDefs.length > 0 ? { tools: toolDefs } : {}),
-            ...(input.outputSchema
-              ? {
-                  output_config: {
-                    format: {
-                      type: "json_schema" as const,
-                      schema: input.outputSchema,
-                    },
-                  },
-                }
-              : {}),
           };
-          const nnOpts = input.signal ? { signal: input.signal } : undefined;
           // Log the EXACT object sent — `betas` appears in the request log IFF
-          // it is actually sent. documents → beta client + Files API beta; else
-          // the verbatim client.messages.create call (preserves the non-stream
-          // Message overload narrowing) sends NO betas, so logging nnParams
-          // (structurally identical) is truthful.
-          if (needsFilesBeta) {
-            const sent = { ...nnParams, betas: [FILES_API_BETA] };
-            await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: sent });
-            // Beta client returns BetaMessage; cast to the non-streaming
-            // Message type (NOT the create() overload union) so response stays
-            // narrowed to Message — same "avoid the Stream union" idiom the
-            // native path uses with its local nativeResponse variable.
-            response = (await client.beta.messages.create(
-              sent as never,
-              nnOpts,
-            )) as unknown as Message;
-          } else {
-            await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: nnParams });
-            response = await client.messages.create(
-              {
-                model: resolvedModel,
-                system: buildSystemParam(input.system, promptCachingEnabled),
-                messages,
-                max_tokens: input.maxTokens ?? 4096,
-                ...(toolDefs && toolDefs.length > 0 ? { tools: toolDefs } : {}),
-                ...(input.outputSchema
-                  ? {
-                      output_config: {
-                        format: {
-                          type: "json_schema" as const,
-                          schema: input.outputSchema,
-                        },
-                      },
-                    }
-                  : {}),
-              },
-              input.signal ? { signal: input.signal } : undefined,
-            );
-          }
+          // it is actually sent: documents need the beta client and the Files API beta.
+          const sent = needsFilesBeta ? { ...nnParams, betas: [FILES_API_BETA] } : nnParams;
+          await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: sent });
+          response = await wholeMessage(needsFilesBeta ? client.beta.messages : client.messages, sent, input.signal);
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response });
 
@@ -939,7 +940,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           const toolUseBlocks = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
           if (textBlocks.length > 0) {
-            finalText = textBlocks.map((b) => b.text).join("");
+            finalText = input.outputSchema ? jsonText(response) : textBlocks.map((b) => b.text).join("");
           }
 
           if (response.stop_reason === "pause_turn") {
@@ -999,8 +1000,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
       return {
         text: finalText,
-        status: "completed",
-        incompleteReason: null,
+        ...ending(response),
         rawBody: JSON.stringify({ text: finalText }),
         usage: extractAnthropicUsage(response),
         model: (response as { model?: string } | undefined)?.model ?? undefined,
@@ -1011,7 +1011,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
     // stream — streaming with multi-step tool loop
     // -----------------------------------------------------------------------
     async stream(input: StreamInput): Promise<void> {
-      const resolvedModel = input.model ?? model;
+      const resolvedModel = input.model || model;
       const maxSteps = input.maxSteps ?? 6;
       const logLabel = input.logLabel ?? "anthropic-stream";
 
@@ -1180,66 +1180,30 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         // so non-container document-stream is just a regular beta call with
         // FILES_API_BETA. Set-dedup in `streamBetas` keeps it clean.
         const streamUseBetaForDocs = !streamUseNativeBeta && streamNeedsFilesBeta;
+        const streamToolDefs = streamUseNativeBeta ? betaToolDefs : gaToolDefs;
+        const streamBody = {
+          model: resolvedModel,
+          system: buildSystemParam(input.system, promptCachingEnabled),
+          messages,
+          ...modelSettings(resolvedModel, { maxTokens: input.maxTokens, reasoningEffort: input.reasoningEffort }),
+          ...(streamToolDefs && streamToolDefs.length > 0 ? { tools: streamToolDefs } : {}),
+          ...(streamUseNativeBeta ? { mcp_servers: streamMcpServersArray, ...streamContainerParam } : {}),
+          ...(streamUseNativeBeta || streamUseBetaForDocs ? { betas: streamBetas } : {}),
+        };
         await writeAnthropicLogFile({
           label: `${logLabel}-step-${step + 1}`,
           kind: "request",
-          body: streamUseNativeBeta
-            ? {
-                model: resolvedModel,
-                system: buildSystemParam(input.system, promptCachingEnabled),
-                messages,
-                tools: betaToolDefs,
-                mcp_servers: streamMcpServersArray,
-                ...streamContainerParam,
-                betas: streamBetas,
-              }
-            : streamUseBetaForDocs
-              ? {
-                  model: resolvedModel,
-                  system: buildSystemParam(input.system, promptCachingEnabled),
-                  messages,
-                  ...(gaToolDefs && gaToolDefs.length > 0 ? { tools: gaToolDefs } : {}),
-                  betas: streamBetas,
-                }
-              : {
-                  model: resolvedModel,
-                  system: buildSystemParam(input.system, promptCachingEnabled),
-                  messages,
-                  tools: gaToolDefs,
-                },
+          body: streamBody,
         });
 
         // Container skills / native MCP require the beta stream endpoint with
         // mcp_servers + container + skills betas. If document attachments are
         // present, still use the beta endpoint to carry the Files-API beta
         // header; else use the GA messages.stream path.
-        const stream = streamUseNativeBeta
-          ? client.beta.messages.stream({
-              model: resolvedModel,
-              system: buildSystemParam(input.system, promptCachingEnabled),
-              messages,
-              max_tokens: input.maxTokens ?? 4096,
-              ...(betaToolDefs.length > 0 ? { tools: betaToolDefs } : {}),
-              mcp_servers: streamMcpServersArray,
-              ...streamContainerParam,
-              betas: streamBetas,
-            } as never)
-          : streamUseBetaForDocs
-            ? client.beta.messages.stream({
-                model: resolvedModel,
-                system: buildSystemParam(input.system, promptCachingEnabled),
-                messages,
-                max_tokens: input.maxTokens ?? 4096,
-                ...(gaToolDefs && gaToolDefs.length > 0 ? { tools: gaToolDefs } : {}),
-                betas: streamBetas,
-              } as never)
-            : client.messages.stream({
-                model: resolvedModel,
-                system: buildSystemParam(input.system, promptCachingEnabled),
-                messages,
-                max_tokens: input.maxTokens ?? 4096,
-                ...(gaToolDefs && gaToolDefs.length > 0 ? { tools: gaToolDefs } : {}),
-              });
+        const stream =
+          streamUseNativeBeta || streamUseBetaForDocs
+            ? client.beta.messages.stream(streamBody as never)
+            : client.messages.stream(streamBody as never);
 
         // Track tool use blocks being built during streaming
         const pendingToolUses: Array<{
@@ -1296,6 +1260,16 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         });
 
         input.onStepEnd(step + 1);
+
+        // The answer was cut off or refused: the caller hears it as an error, because
+        // a stream has no other way to say so.
+        const { incompleteReason } = ending(finalMessage);
+        if (incompleteReason !== null) {
+          const usage = extractAnthropicUsage(finalMessage);
+          if (usage) input.onUsageData?.(usage);
+          input.onError(new Error(`Anthropic ended the answer before it was complete (${incompleteReason}).`));
+          break;
+        }
 
         // The container-skills beta-stream path can trigger server-side
         // activity (mcp_tool_use blocks, pause_turn for a long code-execution
@@ -1449,7 +1423,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
     // generateWithFileInput — send file as document content block via Files API
     // -----------------------------------------------------------------------
     async generateWithFileInput(input: FileInputGenerateInput): Promise<LlmResponse> {
-      const resolvedModel = input.model ?? model;
+      const resolvedModel = input.model || model;
       const logLabel = input.logLabel ?? "anthropic-file-input";
 
       const documentBlock = {
@@ -1469,24 +1443,19 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             ],
           },
         ],
-        max_tokens: input.maxTokens ?? 4096,
+        ...modelSettings(resolvedModel, input),
         betas: [FILES_API_BETA],
-        ...(input.outputSchema
-          ? { output_config: { format: { type: "json_schema" as const, schema: input.outputSchema } } }
-          : {}),
       };
 
       await writeAnthropicLogFile({ label: logLabel, kind: "request", body: requestBody });
 
-      const response = await client.beta.messages.create(requestBody as never);
+      const response = await wholeMessage(client.beta.messages, requestBody);
 
       await writeAnthropicLogFile({ label: logLabel, kind: "response", body: response });
 
-      const text = extractTextFromMessage(response as { content: Array<{ type: string; text?: string }> });
       return {
-        text,
-        status: "completed",
-        incompleteReason: null,
+        text: input.outputSchema ? jsonText(response) : extractTextFromMessage(response),
+        ...ending(response),
         rawBody: JSON.stringify(response),
         usage: extractAnthropicUsage(response),
         model: (response as { model?: string } | undefined)?.model ?? undefined,

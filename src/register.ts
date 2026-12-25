@@ -41,7 +41,6 @@ import {
   getAnthropicSkillSyncCapabilityReady,
   saveAnthropicSkillSyncEnabled,
   CLAUDE_MODELS,
-  type ClaudeModel,
 } from "./index";
 // Logging authority (cinatra#1715 D2, core PR #1969): the connector-local
 // request-log writer + its persisted-authority settings reader, exposed on the
@@ -51,6 +50,8 @@ import { getAnthropicLoggingSettings, writeAnthropicLogFile } from "./telemetry"
 // cinatra.llmProvider ABI v2 native-skills probe (cinatra-ai/cinatra#2093).
 import { probeNativeSkills } from "./native-skills-probe";
 import { ANTHROPIC_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
+import { latestClaudeModel, listClaudeModels, resolveClaudeDefaultModel } from "./latest-model";
+import { LATEST_MODEL_OPTION } from "./model-rules";
 import { readAnthropicModelPrices } from "./model-prices";
 
 import {
@@ -66,18 +67,6 @@ import {
 import { createAnthropicProviderAdapter } from "./adapter/anthropic-adapter";
 
 const PACKAGE_NAME = "@cinatra-ai/anthropic-connector";
-
-// The schema-declared default for the `defaultModel` select (mirror
-// package.json cinatra.configSchema[defaultModel].defaultValue —
-// config-schema.test.ts pins them equal). Because the host does not yet thread
-// `initialValues` into schema-config forms, an un-prepopulated form renders +
-// submits this declared default. Treating that as an explicit choice would
-// CLOBBER an admin's chosen model on any unrelated api-key re-save, so a
-// submitted value equal to the declared default is kept-persisted when the
-// stored model differs (mirrors openai-connector's DECLARED_DEFAULTS no-loss
-// handling). Exported so the config-schema test can pin it equal to the
-// manifest's declared defaultValue.
-export const DECLARED_DEFAULT_MODEL = "claude-sonnet-4-6";
 
 // Local STRUCTURAL shapes of the per-concern host services this connector
 // adapts into its deps slot (ids inlined; the graph stays SDK-type-only; the
@@ -244,10 +233,8 @@ export function register(ctx: ExtensionHostContext): void {
       probeNativeSkills: (input: { skillId: string; version: string; timeoutMs?: number }) =>
         probeNativeSkills(input),
       getDefaultModel: () => getDefaultClaudeModel(),
-      // The host validates against `models` before calling (its previous
-      // CLAUDE_MODELS.includes(...) check); the cast is the same narrowing the
-      // old static import performed.
-      saveDefaultModel: (model: string) => saveDefaultClaudeModel(model as ClaudeModel),
+      // The host validates against `models` before calling.
+      saveDefaultModel: (model: string) => saveDefaultClaudeModel(model),
       saveAPISettings: (input: { apiKey: string }) => saveAnthropicAPISettings(input),
       clearAPISettings: () => clearAnthropicAPISettings(),
       models: CLAUDE_MODELS,
@@ -297,7 +284,9 @@ export function register(ctx: ExtensionHostContext): void {
       providerId: "anthropic",
       createAdapter: async () => {
         const connection = await getConfiguredAnthropicConnection();
-        return connection ? createAnthropicProviderAdapter(connection) : null;
+        if (!connection) return null;
+        const defaultModel = await resolveClaudeDefaultModel(connection);
+        return createAnthropicProviderAdapter({ ...connection, defaultModel });
       },
     } satisfies LlmProviderAdapterSurface,
   });
@@ -369,15 +358,33 @@ export function register(ctx: ExtensionHostContext): void {
     id: "currentConfig",
     handler: async (): Promise<Record<string, string>> => {
       await requireManage();
-      const out: Record<string, string> = {};
-      const model = getPersistedDefaultClaudeModel();
-      // Only a persisted, still-known model hydrates; absent (or a stored
-      // value no longer in CLAUDE_MODELS) leaves the form on its declared
-      // default rather than pre-filling an unselectable option.
-      if (model && (CLAUDE_MODELS as readonly string[]).includes(model)) {
-        out.defaultModel = model;
-      }
-      return out;
+      return { defaultModel: getPersistedDefaultClaudeModel() || LATEST_MODEL_OPTION };
+    },
+  });
+
+  // READ (manage-gated, because it uses the saved key): the options of the default
+  // model select. "Latest" comes first with the model it stands for, then what the
+  // key's own list names. The saved choice stays an option when the list no longer
+  // names it, so a save of another field cannot change it unseen.
+  ctx.ui.registerAction({
+    id: "listModels",
+    handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
+      await requireManage();
+      const connection = await getConfiguredAnthropicConnection();
+      if (!connection) return { options: [] };
+      const [latest, listed] = await Promise.all([
+        latestClaudeModel(connection.apiKey),
+        listClaudeModels(connection.apiKey),
+      ]);
+      const labels = new Map(listed.map(({ id, display_name }) => [id, display_name || id]));
+      const chosen = getPersistedDefaultClaudeModel();
+      if (chosen && !labels.has(chosen)) labels.set(chosen, chosen);
+      return {
+        options: [
+          { value: LATEST_MODEL_OPTION, label: `Latest (${labels.get(latest) ?? latest})` },
+          ...[...labels].map(([value, label]) => ({ value, label })),
+        ],
+      };
     },
   });
 
@@ -385,11 +392,12 @@ export function register(ctx: ExtensionHostContext): void {
   // Claude model. The schema-config form posts the flat text/secret/select
   // inputs as JSON. A blank apiKey is treated as ABSENT (no overwrite) — the
   // form sends an empty secret input when untouched, and saveAnthropicAPISettings
-  // falls back to the currently-stored key. An unknown model value is ignored
-  // (mirrors the prior action's CLAUDE_MODELS.includes guard).
+  // falls back to the currently-stored key. "Latest" ends a choice; another model
+  // becomes the choice when the key's own list names it. Otherwise the choice stays
+  // as it was and the person is told so; a key in the same submission is saved.
   ctx.ui.registerAction({
     id: "saveConnection",
-    handler: async (input: unknown): Promise<{ banner: string }> => {
+    handler: async (input: unknown): Promise<{ banner: string; message?: string }> => {
       await requireManage();
       const fields =
         input && typeof input === "object" ? (input as Record<string, unknown>) : {};
@@ -398,20 +406,20 @@ export function register(ctx: ExtensionHostContext): void {
       if (rawApiKey) {
         await saveAnthropicAPISettings({ apiKey: rawApiKey });
       }
-      if ((CLAUDE_MODELS as readonly string[]).includes(rawModel)) {
-        // Keep-persisted no-loss: skip the write when the submission is
-        // indistinguishable from an un-prepopulated form re-submitting the
-        // declared default over a DIFFERENT stored choice. A value that differs
-        // from the declared default (or a first-time save with no stored model)
-        // is the admin's explicit intent → apply it.
-        const persistedModel = getPersistedDefaultClaudeModel();
-        const isUnprepopulatedDefault =
-          rawModel === DECLARED_DEFAULT_MODEL &&
-          persistedModel !== undefined &&
-          persistedModel !== rawModel;
-        if (!isUnprepopulatedDefault) {
-          saveDefaultClaudeModel(rawModel as ClaudeModel);
+      if (rawModel === LATEST_MODEL_OPTION) {
+        saveDefaultClaudeModel(undefined);
+      } else if (rawModel && rawModel !== getPersistedDefaultClaudeModel()) {
+        const connection = await getConfiguredAnthropicConnection();
+        const listed = connection ? await listClaudeModels(connection.apiKey).catch(() => null) : [];
+        if (!listed?.some(({ id }) => id === rawModel)) {
+          return {
+            banner: "error",
+            message: listed
+              ? "The default model was not changed: this API key does not list that model."
+              : "The default model was not changed: Anthropic's model list could not be read.",
+          };
         }
+        saveDefaultClaudeModel(rawModel);
       }
       return { banner: "saved" };
     },

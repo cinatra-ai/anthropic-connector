@@ -1,5 +1,6 @@
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getAnthropicDeps } from "./deps";
+import { DECLARED_DEFAULT_CLAUDE_MODEL } from "./model-rules";
 
 // The legacy connector-config row that older installs used as a plaintext
 // credential fallback (read via `readAnthropicConnectionFromDatabase`). Modern
@@ -45,29 +46,21 @@ function extractApiKey(credentials: unknown): string | null {
 export { registerAnthropicConnector } from "./deps";
 export type { AnthropicConnectorDeps } from "./deps";
 
-// `claude-opus-4-7` is an allowed configurable model.
-// It is NOT a new default — `getDefaultClaudeModel()` still returns haiku (dev) /
-// sonnet (prod).
-//
-// NOTE on the two Anthropic model lists: this connector UI list and
-// `ALLOWED_MODEL_IDS.anthropic` in `packages/agents/src/llm-provider-policy.ts`
-// are DISTINCT layers (connector model picker vs OAS-validator allow-list). The
-// lists intentionally do not have to be identical, but any model selectable here
-// must also be accepted by the policy validator when it is used in agent OAS.
-// `claude-opus-4-7` is present in BOTH lists, so an admin selecting it here is
-// also accepted by the policy validator.
+// The models the host's own provider page offers. The setup page of this connector
+// does not use this list: it offers what the key's own model list names.
 export const CLAUDE_MODELS = [
+  "claude-opus-5-6",
   "claude-opus-4-7",
   "claude-opus-4",
   "claude-sonnet-4-6",
   "claude-haiku-4-5-20251001",
 ] as const;
-export type ClaudeModel = (typeof CLAUDE_MODELS)[number];
 
 export type AnthropicAPISettings = {
   apiKey?: string;
   lastSavedAt?: string;
-  defaultModel?: ClaudeModel;
+  /** Only a model a person chose; absent means the latest one. */
+  defaultModel?: string;
   mcpMode?: "native" | "function-tools";
   promptCachingEnabled?: boolean;
 };
@@ -99,27 +92,20 @@ export function getAnthropicAPISettings() {
   } satisfies AnthropicAPISettings;
 }
 
-export function getDefaultClaudeModel(): ClaudeModel {
-  const settings = readSettings();
-  const devDefault: ClaudeModel = "claude-haiku-4-5-20251001";
-  const prodDefault: ClaudeModel = "claude-sonnet-4-6";
-  return settings.defaultModel ?? (getAnthropicDeps().isAppDevelopmentMode() ? devDefault : prodDefault);
+/** The chosen model, else the declared default. Synchronous, so it cannot read the
+ *  model list; a call takes its model from `resolveClaudeDefaultModel`. */
+export function getDefaultClaudeModel(): string {
+  return readSettings().defaultModel || DECLARED_DEFAULT_CLAUDE_MODEL;
 }
 
-export function saveDefaultClaudeModel(model: ClaudeModel) {
+/** Save a person's choice; `undefined` ends it, and the latest model counts again. */
+export function saveDefaultClaudeModel(model: string | undefined) {
   const current = readSettings();
   writeSettings({ ...current, defaultModel: model });
 }
 
-/**
- * The RAW persisted default model (unresolved — `undefined` when the admin has
- * never chosen one), distinct from `getDefaultClaudeModel()` which resolves the
- * dev/prod fallback. The schema-config save action reads this to decide whether
- * an incoming DECLARED-DEFAULT model value is an explicit choice or an
- * un-prepopulated form re-submitting the declared default (keep persisted, no
- * clobber).
- */
-export function getPersistedDefaultClaudeModel(): ClaudeModel | undefined {
+/** The model a person chose, or `undefined` when the connection follows the latest. */
+export function getPersistedDefaultClaudeModel(): string | undefined {
   return readSettings().defaultModel;
 }
 

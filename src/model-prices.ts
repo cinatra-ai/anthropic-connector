@@ -7,8 +7,10 @@
 //
 // The multiplier is the one in core's own batch table
 // (packages/metric-cost-api/src/pricing/index.ts) at core commit 4cab770f4, and
-// `asOf` is the day core's table last wrote it. Core finds an entry by the exact
-// model id.
+// `asOf` is the day core's table last wrote it. That table does not
+// name `claude-opus-5-6`; its page states the same half price
+// (https://platform.claude.com/docs/en/models/opus-5-6/overview, read on
+// 2026-12-25). Core finds an entry by the exact model id.
 
 // Declared here and not taken from the SDK's surface type: `readPricing` is a
 // member of that type since SDK 2.13.0 only, and the declared `sdkAbiRange`
@@ -23,6 +25,7 @@ const AS_OF = "2026-08-09";
  * list in step with both.
  */
 const MODELS = [
+  "claude-opus-5-6",
   "claude-opus-4-7",
   "claude-opus-4",
   "claude-sonnet-4-6",
