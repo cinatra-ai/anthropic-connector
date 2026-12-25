@@ -4,7 +4,6 @@ import type {
   MessageParam,
   ContentBlockParam,
   ToolUseBlock,
-  TextBlock,
   TextBlockParam,
   RawMessageStreamEvent,
   Tool,
@@ -495,23 +494,35 @@ async function wholeMessage(
 const REGULAR_STOP_REASONS: readonly string[] = ["end_turn", "stop_sequence", "tool_use"];
 
 /** How the provider ended an answer, and why when it ended it early. */
-function ending(message: unknown): { status: string; incompleteReason: string | null } {
+function ending(message: unknown, inFormat = false): { status: string; incompleteReason: string | null } {
   const reason = (message as { stop_reason?: string | null } | undefined)?.stop_reason;
-  return reason && !REGULAR_STOP_REASONS.includes(reason)
+  // An answer in a JSON format that ends with a tool call has not come yet: the call was
+  // the last step the caller allows.
+  return reason && (!REGULAR_STOP_REASONS.includes(reason) || (inFormat && reason === "tool_use"))
     ? { status: "incomplete", incompleteReason: reason }
     : { status: "completed", incompleteReason: null };
 }
 
+type AnswerBlocks = { stop_reason?: string | null; content: Array<{ type: string; text?: string }> };
+
+/** All text blocks of an answer as one text; null when it has none. */
+function allText({ content }: AnswerBlocks): string | null {
+  const blocks = content.filter((block) => block.type === "text");
+  return blocks.length > 0 ? blocks.map((block) => block.text).join("") : null;
+}
+
 /**
- * The text of an answer in a JSON format: the last text block, because an earlier
- * one can hold unfinished JSON; none when the provider says that the answer does
- * not fit the schema.
+ * The text of an answer in a JSON format: the last text block, because an earlier one
+ * can hold JSON or a remark around a tool call. None when the provider says that the
+ * answer does not fit the schema, and none when it ends with a tool call or a paused
+ * turn: its text is a remark then, and the answer would still come.
  *
- * https://platform.claude.com/docs/en/models/opus-5-6/migration-guide, read on 2026-12-25.
+ * https://platform.claude.com/docs/en/build-with-claude/structured-outputs and its page
+ * "Troubleshooting", read on 2026-12-25.
  */
-function jsonText(message: { stop_reason?: string | null; content: Array<{ type: string; text?: string }> }): string | null {
-  if (message.stop_reason === "schema_enforcement_failed") return null;
-  return message.content.filter((block) => block.type === "text").at(-1)?.text || null;
+function jsonText({ stop_reason, content }: AnswerBlocks): string | null {
+  if (["schema_enforcement_failed", "tool_use", "pause_turn"].includes(stop_reason ?? "")) return null;
+  return content.filter((block) => block.type === "text").at(-1)?.text || null;
 }
 
 function extractTextFromMessage(message: { content: Array<{ type: string; text?: string }> }): string | null {
@@ -755,7 +766,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             model: resolvedModel,
             system: buildSystemParam(input.system, promptCachingEnabled),
             messages,
-            ...modelSettings(resolvedModel, { ...input, outputSchema: undefined }),
+            ...modelSettings(resolvedModel, input),
             tools: nativeTools,
             mcp_servers: mcpServersArray,
             ...containerParam,
@@ -803,13 +814,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: nativeResponse });
 
-          const textBlocks = nativeResponse.content.filter((b): b is TextBlock => b.type === "text");
           // Native MCP mode: Anthropic executes mcp_tool_use blocks server-side — host only processes standard tool_use blocks.
           const toolUseBlocks = nativeResponse.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
-          if (textBlocks.length > 0) {
-            finalText = textBlocks.map((b) => b.text).join("");
-          }
+          // In a JSON format never the text of an earlier step: it is not the answer.
+          finalText = input.outputSchema ? jsonText(nativeResponse) : (allText(nativeResponse) ?? finalText);
 
           // Detect server-side MCP tool execution — these blocks need no host action.
           const mcpToolUseBlocks = (nativeResponse.content as Array<{ type: string }>).filter(
@@ -944,17 +953,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response });
 
-          // Extract text and tool use blocks
-          const textBlocks = response.content.filter((b): b is TextBlock => b.type === "text");
           // Only process standard tool_use blocks — mcp_tool_use blocks (native mode) are handled server-side by Anthropic.
           const toolUseBlocks = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
-          if (input.outputSchema) {
-            // Never the text of an earlier step: it is not the answer in the format.
-            finalText = jsonText(response);
-          } else if (textBlocks.length > 0) {
-            finalText = textBlocks.map((b) => b.text).join("");
-          }
+          // In a JSON format never the text of an earlier step: it is not the answer.
+          finalText = input.outputSchema ? jsonText(response) : (allText(response) ?? finalText);
 
           if (response.stop_reason === "pause_turn") {
             // Anthropic paused a long-running turn (e.g. mid-web-search step).
@@ -1013,7 +1016,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
       return {
         text: finalText,
-        ...ending(response),
+        ...ending(response, input.outputSchema !== undefined),
         rawBody: JSON.stringify({ text: finalText }),
         usage: extractAnthropicUsage(response),
         model: (response as { model?: string } | undefined)?.model ?? undefined,

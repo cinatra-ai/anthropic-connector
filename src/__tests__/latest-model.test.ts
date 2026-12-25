@@ -598,6 +598,81 @@ describe("an answer that did not end by itself", () => {
 
 describe("an answer in a JSON format", () => {
   const outputSchema = { type: "object" };
+  const look = { name: "look", description: "d", parameters: { type: "object" }, execute: async () => ({}) };
+  const native: Array<[string, unknown]> = [
+    ["tool servers", { type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }],
+    ["provider-side skills", { type: "container_skills", skills: [{ skillId: "skill_1", version: "1", catalogSkillId: "c/s" }] }],
+  ];
+
+  describe.each(native)("of a plain call with %s", (kind, tool) => {
+    const ask = async (over: Record<string, unknown> = {}) =>
+      (await createAdapter())!.generate({ system: "s", prompt: "u", tools: [tool, look] as never, maxSteps: 2, ...over });
+
+    it("is asked for together with the tools, and is the last text block", async () => {
+      answer = answerWith(message([text("I look first."), text('{"a":1}')]));
+      expect(await ask({ outputSchema })).toMatchObject({ text: '{"a":1}', status: "completed" });
+      expect(requests).toHaveLength(1);
+      expect(requests[0].output_config).toEqual({ effort: "medium", format: { type: "json_schema", schema: outputSchema } });
+      expect(requests[0].tools).toContainEqual(expect.objectContaining({ name: "look" }));
+      expect(requests[0]).toHaveProperty(kind === "tool servers" ? "mcp_servers.0" : "container.skills.0");
+    });
+
+    it("is never the text of an earlier step", async () => {
+      answer = (body) =>
+        answerWith(requests.length === 1 ? message([text("I look first."), toolUse], "tool_use") : message([], "refusal"))(body);
+      expect(await ask({ outputSchema })).toMatchObject({ text: null, status: "incomplete", incompleteReason: "refusal" });
+      expect(requests.map((body) => (body.output_config as { format?: unknown }).format)).toEqual(
+        Array(2).fill({ type: "json_schema", schema: outputSchema }),
+      );
+    });
+
+    it("has no text when it does not fit the schema", async () => {
+      answer = answerWith(message([text("{}")], "schema_enforcement_failed"));
+      expect(await ask({ outputSchema })).toMatchObject({
+        text: null,
+        status: "incomplete",
+        incompleteReason: "schema_enforcement_failed",
+      });
+    });
+
+    it("is not asked for without a schema, and all blocks are one text", async () => {
+      answer = answerWith(message([text("one "), text("two")]));
+      expect((await ask()).text).toBe("one two");
+      expect(requests[0].output_config).toEqual({ effort: "medium" });
+    });
+  });
+
+  describe.each<[string, unknown[]]>([
+    ["no native tool", []],
+    ...native.map(([kind, tool]): [string, unknown[]] => [kind, [tool]]),
+  ])("of a plain call with %s", (_kind, tools) => {
+    const ask = async (over: Record<string, unknown> = {}) =>
+      (await createAdapter())!.generate({
+        system: "s", prompt: "u", tools: [...tools, look] as never, maxSteps: 2, outputSchema, ...over,
+      });
+
+    it.each([
+      ["a tool call", message([text("I look first."), toolUse], "tool_use")],
+      ["a paused turn", message([text("I search first.")], "pause_turn")],
+    ])("has no text and is unfinished when the last step ends with %s", async (_case, last) => {
+      answer = answerWith(last);
+      for (const maxSteps of [1, 2]) {
+        requests = [];
+        expect(await ask({ maxSteps })).toMatchObject({ text: null, status: "incomplete", incompleteReason: last.stop_reason });
+        expect(requests).toHaveLength(maxSteps);
+      }
+    });
+
+    it("has no text when the last text block holds none", async () => {
+      answer = answerWith(message([text("I look first."), { type: "text" }]));
+      expect((await ask()).text).toBeNull();
+    });
+
+    it("without a format ends with a tool call as before", async () => {
+      answer = answerWith(message([text("I look first."), toolUse], "tool_use"));
+      expect(await ask({ outputSchema: undefined })).toMatchObject({ text: "I look first.", status: "completed" });
+    });
+  });
 
   it("is the last text block", async () => {
     answer = answerWith(message([text('{"a":'), text('{"a":1}')]));
