@@ -10,12 +10,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Changed: a caller's output limit means the answer. A model that thinks (version 5 and later) gets 16,000 tokens more for the thinking, up to its own maximum of 128,000. An answer with a limit above 21,333 tokens is streamed and collected, because the SDK refuses it otherwise.
 - Changed: an answer that did not end by itself is reported in a plain call, a file input and a stream: `status` and `incompleteReason` carry the provider's stop reason, and a stream ends with an error. That includes a paused turn that the last step did not finish; a stream now also resumes a paused turn when no native MCP server is used.
 - Changed: a batch request to a model from version 4.7 on carries no temperature, because such a model refuses it.
-- Fixed: in a file input, and in a plain call without native MCP servers and provider-side skills, an answer in a JSON format is read from the last text block, and one that does not fit the schema has no text. A call with one of these two and batch work read all text blocks as before.
+- Fixed: an answer in a JSON format is read from the last text block in a file input and a plain call. An answer that does not fit its schema has no text.
+- Fixed: a plain call with native MCP servers or provider-side skills sends the output schema of its caller. It was left out without a word.
+- Fixed: a plain call for an answer in a JSON format whose last allowed step ends with a tool call or a paused turn has no text and is reported as incomplete. The remark before a tool call was given back as the finished answer.
 - Fixed: a model the provider no longer offers is an error with status 404 also when native MCP is used, without a second try.
 - Fixed: the probe of provider-side skills uses the same model as the calls, and its time limit covers the read of the model list.
 - Added: the select of the default model on the setup page offers the models the key's own list names, without previews and models on their way out, and "Latest" with the model it stands for. A chosen model comes first. "Latest" ends a choice.
 - Changed: a save that does not change the model leaves the choice as it is. A new model must stand in the key's own list, else the page says why it was not changed. Before, a model outside a fixed list was ignored without a word.
-- Fixed: the select loads its options after the first key is saved, without a reload of the page.
+- Fixed: the select loads its options after the first key is saved, or one that replaces a refused key, without a reload of the page.
 - Fixed: a model list that holds a blank name counts as unreadable.
 - Fixed: every error that leaves the adapter is free of the key, also one at the end of a stream or in the rows of a batch, and also when the key was saved with blanks around it. A stream whose end fails reports that to its caller.
 

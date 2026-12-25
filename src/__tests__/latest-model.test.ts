@@ -423,17 +423,41 @@ describe("a chosen model", () => {
     expect(await defaultModel()).toBe("claude-opus-5-6");
   });
 
-  it("is shown in any case, and Latest only with a key, so the select loads again after the first one", async () => {
+  // The form loads the options again only when the value it gets changes.
+  it.each([
+    ["Latest", undefined, "latest"],
+    ["a chosen model", "claude-sonnet-5-6", "claude-sonnet-5-6"],
+  ])("%s is the value of the form exactly when the select has options", async (_case, chosen, value) => {
+    settings.defaultModel = chosen;
+    const options = async () =>
+      ((await uiAction("listModels").catch(() => ({ options: [] }))) as { options: Array<{ value: string }> }).options;
+    const without = async () => {
+      expect(await uiAction("currentConfig")).toEqual({});
+      expect(await options()).toEqual([]);
+      // The form then names no model, and a save keeps the choice.
+      expect(await uiAction("saveConnection", { defaultModel: "" })).toEqual({ banner: "saved" });
+      expect(settings.defaultModel).toBe(chosen);
+    };
+    const withOptions = async () => {
+      expect(await uiAction("currentConfig")).toEqual({ defaultModel: value });
+      expect((await options())[0].value).toBe(value);
+    };
+    // No key, then the first one.
     apiKey = undefined;
-    expect(await uiAction("currentConfig")).toEqual({});
-    expect(await uiAction("listModels")).toEqual({ options: [] });
+    await without();
     expect(await uiAction("saveConnection", { apiKey: "first-made-up-key" })).toEqual({ banner: "saved" });
-    expect(await uiAction("currentConfig")).toEqual({ defaultModel: "latest" });
-    await uiAction("listModels");
-    expect(listReads).toEqual(["first-made-up-key"]);
-    settings.defaultModel = "claude-sonnet-5-6";
+    await withOptions();
+    // The provider refuses the key, then another one replaces it.
+    listed = () => json({}, 401);
+    await without();
+    listed = LISTED;
+    expect(await uiAction("saveConnection", { apiKey: "other-made-up-key" })).toEqual({ banner: "saved" });
+    await withOptions();
+    // The key is gone, or cannot be read.
     serviceKey = undefined;
-    expect(await uiAction("currentConfig")).toEqual({ defaultModel: "claude-sonnet-5-6" });
+    await without();
+    serviceKey = new Error("no made-up-key");
+    expect(await uiAction("currentConfig")).toEqual({});
   });
 
   it("comes first in the select, so a form that could not load the saved values keeps it", async () => {
@@ -456,6 +480,17 @@ describe("a chosen model", () => {
       banner: "error",
       message: `The default model was not changed: ${why}`,
     });
+    expect(settings.defaultModel).toBe("claude-opus-5-5");
+  });
+
+  it("stays when the save also holds a new key, which is saved, and the page says so", async () => {
+    settings.defaultModel = "claude-opus-5-5";
+    expect(await uiAction("saveConnection", { apiKey: "new-made-up-key", defaultModel: "claude-none-1" })).toEqual({
+      banner: "error",
+      message: "The default model was not changed: this API key does not list that model.",
+    });
+    expect(serviceKey).toBe("new-made-up-key");
+    expect(listReads).toEqual(["new-made-up-key"]);
     expect(settings.defaultModel).toBe("claude-opus-5-5");
   });
 
@@ -718,6 +753,81 @@ describe("an answer that did not end by itself", () => {
 
 describe("an answer in a JSON format", () => {
   const outputSchema = { type: "object" };
+  const look = { name: "look", description: "d", parameters: { type: "object" }, execute: async () => ({}) };
+  const native: Array<[string, unknown]> = [
+    ["tool servers", { type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }],
+    ["provider-side skills", { type: "container_skills", skills: [{ skillId: "skill_1", version: "1", catalogSkillId: "c/s" }] }],
+  ];
+
+  describe.each(native)("of a plain call with %s", (kind, tool) => {
+    const ask = async (over: Record<string, unknown> = {}) =>
+      (await createAdapter())!.generate({ system: "s", prompt: "u", tools: [tool, look] as never, maxSteps: 2, ...over });
+
+    it("is asked for together with the tools, and is the last text block", async () => {
+      answer = answerWith(message([text("I look first."), text('{"a":1}')]));
+      expect(await ask({ outputSchema })).toMatchObject({ text: '{"a":1}', status: "completed" });
+      expect(requests).toHaveLength(1);
+      expect(requests[0].output_config).toEqual({ effort: "medium", format: { type: "json_schema", schema: outputSchema } });
+      expect(requests[0].tools).toContainEqual(expect.objectContaining({ name: "look" }));
+      expect(requests[0]).toHaveProperty(kind === "tool servers" ? "mcp_servers.0" : "container.skills.0");
+    });
+
+    it("is never the text of an earlier step", async () => {
+      answer = (body) =>
+        answerWith(requests.length === 1 ? message([text("I look first."), toolUse], "tool_use") : message([], "refusal"))(body);
+      expect(await ask({ outputSchema })).toMatchObject({ text: null, status: "incomplete", incompleteReason: "refusal" });
+      expect(requests.map((body) => (body.output_config as { format?: unknown }).format)).toEqual(
+        Array(2).fill({ type: "json_schema", schema: outputSchema }),
+      );
+    });
+
+    it("has no text when it does not fit the schema", async () => {
+      answer = answerWith(message([text("{}")], "schema_enforcement_failed"));
+      expect(await ask({ outputSchema })).toMatchObject({
+        text: null,
+        status: "incomplete",
+        incompleteReason: "schema_enforcement_failed",
+      });
+    });
+
+    it("is not asked for without a schema, and all blocks are one text", async () => {
+      answer = answerWith(message([text("one "), text("two")]));
+      expect((await ask()).text).toBe("one two");
+      expect(requests[0].output_config).toEqual({ effort: "medium" });
+    });
+  });
+
+  describe.each<[string, unknown[]]>([
+    ["no native tool", []],
+    ...native.map(([kind, tool]): [string, unknown[]] => [kind, [tool]]),
+  ])("of a plain call with %s", (_kind, tools) => {
+    const ask = async (over: Record<string, unknown> = {}) =>
+      (await createAdapter())!.generate({
+        system: "s", prompt: "u", tools: [...tools, look] as never, maxSteps: 2, outputSchema, ...over,
+      });
+
+    it.each([
+      ["a tool call", message([text("I look first."), toolUse], "tool_use")],
+      ["a paused turn", message([text("I search first.")], "pause_turn")],
+    ])("has no text and is unfinished when the last step ends with %s", async (_case, last) => {
+      answer = answerWith(last);
+      for (const maxSteps of [1, 2]) {
+        requests = [];
+        expect(await ask({ maxSteps })).toMatchObject({ text: null, status: "incomplete", incompleteReason: last.stop_reason });
+        expect(requests).toHaveLength(maxSteps);
+      }
+    });
+
+    it("has no text when the last text block holds none", async () => {
+      answer = answerWith(message([text("I look first."), { type: "text" }]));
+      expect((await ask()).text).toBeNull();
+    });
+
+    it("without a format ends with a tool call as before", async () => {
+      answer = answerWith(message([text("I look first."), toolUse], "tool_use"));
+      expect(await ask({ outputSchema: undefined })).toMatchObject({ text: "I look first.", status: "completed" });
+    });
+  });
 
   it("is the last text block", async () => {
     answer = answerWith(message([text('{"a":'), text('{"a":1}')]));
@@ -831,11 +941,14 @@ describe("an error of the provider", () => {
     answer = (_body, path) => (path.endsWith("/results") ? new Response(rows) : json(batch));
     const adapter = (await createAdapter())!;
     expect(await adapter.batchV2!.download("b")).toMatchObject([{ error: { message: "refused: [API key]" } }]);
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    rows = "made-up-key is no row";
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Short enough for the parser to quote the whole row.
+    rows = "made-up-key: no row";
     const error = await exits["batchV2.download"](adapter);
     expect(error).toBeInstanceOf(Error);
-    expect(inspect(error, { depth: 9, showHidden: true })).not.toContain("made-up-key");
+    const shown = inspect([error, logged.mock.calls, vi.mocked(console.warn).mock.calls], { depth: 9, showHidden: true });
+    expect(shown).toContain('"[API key]: no row"');
+    expect(shown).not.toContain("made-up-key");
   });
 });
 

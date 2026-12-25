@@ -17,13 +17,14 @@ const mocks = vi.hoisted(() => ({
   clearAnthropicAPISettings: vi.fn(async () => ({})),
   saveDefaultClaudeModel: vi.fn(),
   getPersistedDefaultClaudeModel: vi.fn<() => string | undefined>(() => undefined),
+  getConfiguredAnthropicConnection: vi.fn<() => Promise<{ apiKey: string } | null>>(async () => null),
   getAnthropicAPIStatus: vi.fn(() => ({ status: "not_connected", detail: "Add a key." })),
   getAnthropicSkillSyncCapabilityReady: vi.fn(() => true),
   saveAnthropicSkillSyncEnabled: vi.fn(async () => ({ ok: true }) as { ok: true } | { ok: false; reason: "unavailable" }),
 }));
 
 vi.mock("../index", () => ({
-  getConfiguredAnthropicConnection: vi.fn(async () => null),
+  getConfiguredAnthropicConnection: mocks.getConfiguredAnthropicConnection,
   getDefaultClaudeModel: vi.fn(() => "claude-sonnet-4-6"),
   saveDefaultClaudeModel: mocks.saveDefaultClaudeModel,
   getPersistedDefaultClaudeModel: mocks.getPersistedDefaultClaudeModel,
@@ -38,6 +39,11 @@ vi.mock("../index", () => ({
     "claude-sonnet-4-6",
     "claude-haiku-4-5-20251001",
   ],
+}));
+
+vi.mock("../latest-model", async (original) => ({
+  ...(await original<typeof import("../latest-model")>()),
+  listModels: vi.fn(async () => []),
 }));
 
 import { register } from "../register";
@@ -155,6 +161,7 @@ describe("anthropic-connector register(ctx) — schema-config named actions", ()
   it("currentConfig returns the persisted model (manage-gated) and NEVER an apiKey", async () => {
     const require = vi.fn(async () => {});
     mocks.getPersistedDefaultClaudeModel.mockReturnValue("claude-opus-4-7");
+    mocks.getConfiguredAnthropicConnection.mockResolvedValueOnce({ apiKey: "made-up-key" });
     const { ctx, uiActions } = makeCtx({
       "@cinatra-ai/host:extension-action-guard": { require },
     });

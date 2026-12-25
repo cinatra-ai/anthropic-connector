@@ -362,11 +362,13 @@ export function register(ctx: ExtensionHostContext): void {
     id: "currentConfig",
     handler: async (): Promise<Record<string, string>> => {
       await requireManage();
-      const chosen = getPersistedDefaultClaudeModel();
-      if (chosen) return { defaultModel: chosen };
-      // "Latest" only with a saved key: the form loads the options of the select again
-      // when this value changes, so the select fills after the first key is saved.
-      return getAnthropicAPIStatus().status === "connected" ? { defaultModel: LATEST_MODEL_OPTION } : {};
+      // The form loads the options of the select again only when this value changes. So
+      // there is one exactly when there are options, also for a model a person chose: the
+      // first key, or a key that replaces a refused one, then fills the select. Without a
+      // value a save leaves the choice as it is.
+      const apiKey = await savedKey().catch(() => undefined);
+      const listed = apiKey && (await listModels(apiKey).catch(() => undefined));
+      return listed ? { defaultModel: getPersistedDefaultClaudeModel() ?? LATEST_MODEL_OPTION } : {};
     },
   });
 
