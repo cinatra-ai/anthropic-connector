@@ -4,6 +4,16 @@ All notable changes to this connector are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+- Changed: a connection without a chosen model uses the newest model of the Opus line in Anthropic's own model list (no preview or dated variant), also in development mode. Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer for the same key in this process stays, and without one the declared default, now `claude-opus-5-6`. A saved model stays a choice.
+- Changed: a call is sent with the effort its caller names, else `medium`. A model that takes no effort gets none.
+- Changed: a caller's output limit means the answer. A model that thinks (version 5 and later) gets 16,000 tokens more for the thinking, up to its own maximum of 128,000. An answer with a limit above 21,333 tokens is streamed and collected, because the SDK refuses it otherwise.
+- Changed: an answer that did not end by itself is reported in a plain call, a file input and a stream: `status` and `incompleteReason` carry the provider's stop reason, and a stream ends with an error. That includes a paused turn that the last step did not finish; a stream now also resumes a paused turn when no native MCP server is used.
+- Changed: a batch request to a model from version 4.7 on carries no temperature, because such a model refuses it.
+- Fixed: in a file input, and in a plain call without native MCP servers and provider-side skills, an answer in a JSON format is read from the last text block, and one that does not fit the schema has no text. A call with one of these two and batch work read all text blocks as before.
+- Fixed: a model the provider no longer offers is an error with status 404 also when native MCP is used, without a second try.
+- Fixed: the probe of provider-side skills uses the same model as the calls, and its time limit covers the read of the model list.
+
 ## 0.1.8
 - Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
 

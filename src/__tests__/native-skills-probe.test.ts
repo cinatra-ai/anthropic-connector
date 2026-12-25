@@ -28,6 +28,10 @@ vi.mock("../index", () => ({
   getMcpMode: () => storedMode.value,
 }));
 
+vi.mock("../latest-model", () => ({
+  resolveClaudeDefaultModel: async ({ defaultModel }: { defaultModel?: string }) => defaultModel || "the-latest",
+}));
+
 import { probeNativeSkills } from "../native-skills-probe";
 
 const originalFetch = globalThis.fetch;
@@ -101,6 +105,8 @@ describe("probeNativeSkills — the REAL container.skills request", () => {
     expect(headers["anthropic-beta"]).toContain("files-api-2025-04-14");
 
     const body = JSON.parse(String(init.body));
+    // The model the calls of this connection use.
+    expect(body.model).toBe("the-latest");
     // BOTH halves of the reference, and the EXACT revision the host proved was
     // uploaded — never "latest", which could resolve a different revision.
     expect(body.container.skills).toEqual([

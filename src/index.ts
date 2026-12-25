@@ -1,5 +1,6 @@
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getAnthropicDeps } from "./deps";
+import { DECLARED_DEFAULT_CLAUDE_MODEL } from "./model-rules";
 
 // The legacy connector-config row that older installs used as a plaintext
 // credential fallback (read via `readAnthropicConnectionFromDatabase`). Modern
@@ -45,9 +46,8 @@ function extractApiKey(credentials: unknown): string | null {
 export { registerAnthropicConnector } from "./deps";
 export type { AnthropicConnectorDeps } from "./deps";
 
-// `claude-opus-4-7` is an allowed configurable model.
-// It is NOT a new default — `getDefaultClaudeModel()` still returns haiku (dev) /
-// sonnet (prod).
+// The models the select of this connector's setup page offers. The default of a
+// connection without a chosen model does not come from here (./latest-model).
 //
 // NOTE on the two Anthropic model lists: this connector UI list and
 // `ALLOWED_MODEL_IDS.anthropic` in `packages/agents/src/llm-provider-policy.ts`
@@ -99,11 +99,10 @@ export function getAnthropicAPISettings() {
   } satisfies AnthropicAPISettings;
 }
 
-export function getDefaultClaudeModel(): ClaudeModel {
-  const settings = readSettings();
-  const devDefault: ClaudeModel = "claude-haiku-4-5-20251001";
-  const prodDefault: ClaudeModel = "claude-sonnet-4-6";
-  return settings.defaultModel ?? (getAnthropicDeps().isAppDevelopmentMode() ? devDefault : prodDefault);
+/** The chosen model, else the declared default. Synchronous, so it cannot read the
+ *  model list; a call takes its model from `resolveClaudeDefaultModel`. */
+export function getDefaultClaudeModel(): string {
+  return readSettings().defaultModel || DECLARED_DEFAULT_CLAUDE_MODEL;
 }
 
 export function saveDefaultClaudeModel(model: ClaudeModel) {
@@ -113,8 +112,8 @@ export function saveDefaultClaudeModel(model: ClaudeModel) {
 
 /**
  * The RAW persisted default model (unresolved — `undefined` when the admin has
- * never chosen one), distinct from `getDefaultClaudeModel()` which resolves the
- * dev/prod fallback. The schema-config save action reads this to decide whether
+ * never chosen one), distinct from `getDefaultClaudeModel()` which answers the
+ * declared default then. The schema-config save action reads this to decide whether
  * an incoming DECLARED-DEFAULT model value is an explicit choice or an
  * un-prepopulated form re-submitting the declared default (keep persisted, no
  * clobber).

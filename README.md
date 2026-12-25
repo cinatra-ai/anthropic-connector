@@ -1,6 +1,6 @@
 # Anthropic
 
-Connect your Anthropic account so Cinatra agents can run on Claude. Once you bring your API key, any agent pinned to a Claude model becomes runnable, and you can choose the default Claude variant the workspace falls back to when an agent does not name one explicitly. Full documentation lives in the Integrations hub at https://docs.cinatra.ai/integrations/anthropic/
+Connect your Anthropic account so Cinatra agents can run on Claude. Once you bring your API key, any agent pinned to a Claude model becomes runnable, and you can choose the default Claude model the workspace falls back to when an agent does not name one explicitly; without a choice that is the newest Opus model. Full documentation lives in the Integrations hub at https://docs.cinatra.ai/integrations/anthropic/
 
 ## Works with
 
