@@ -272,7 +272,8 @@ export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV
       return {
         customId,
         status: "succeeded",
-        text: extractText(message.content),
+        // The row itself says that an answer does not fit the output schema of its request.
+        text: message.stop_reason === "schema_enforcement_failed" ? null : extractText(message.content),
         model: typeof message.model === "string" ? message.model : null,
         ...(usage === undefined ? {} : { usage }),
         stopReason: message.stop_reason ?? null,
