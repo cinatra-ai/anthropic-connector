@@ -30,6 +30,8 @@
  */
 
 import { getConfiguredAnthropicConnection, getMcpMode } from "./index";
+import { resolveClaudeDefaultModel } from "./latest-model";
+import { withoutKey } from "./without-key";
 
 const ANTHROPIC_API_BASE = "https://api.anthropic.com";
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -93,6 +95,14 @@ export async function probeNativeSkills(input: {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
+    // The model the calls of this connection use, so that the probe proves that one. The
+    // time limit of the probe covers this too; the read of the list goes on for others.
+    const model = await Promise.race([
+      resolveClaudeDefaultModel(connection),
+      new Promise<never>((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason));
+      }),
+    ]);
     const res = await fetch(`${ANTHROPIC_API_BASE}/v1/messages`, {
       method: "POST",
       signal: controller.signal,
@@ -103,7 +113,7 @@ export async function probeNativeSkills(input: {
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        model: connection.defaultModel ?? "claude-sonnet-4-6",
+        model,
         // Smallest viable request: one token out, one word in. The point is
         // whether the API ACCEPTS the container.skills shape, not what Claude
         // says.
@@ -122,7 +132,7 @@ export async function probeNativeSkills(input: {
       return { accepted: true, mode: "container-skills" };
     }
 
-    const detail = await res.text().catch(() => "");
+    const detail = withoutKey(await res.text().catch(() => ""), connection.apiKey);
     return {
       accepted: false,
       mode: "container-skills",
@@ -131,6 +141,8 @@ export async function probeNativeSkills(input: {
       // carry a credential or an unbounded payload.
       reason: `Anthropic rejected a container.skills request (HTTP ${res.status}). ${redactProbeDetail(detail)}`.trim(),
     };
+  } catch (error) {
+    throw withoutKey(error, connection.apiKey);
   } finally {
     clearTimeout(timer);
   }

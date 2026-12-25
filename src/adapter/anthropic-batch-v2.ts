@@ -38,6 +38,7 @@ import type {
   MessageBatchIndividualResponse,
   BatchCreateParams,
 } from "@anthropic-ai/sdk/resources/messages/batches";
+import { DEFAULT_ANSWER_TOKENS, effortFor, outputLimitFor, takesTemperature } from "../model-rules";
 import type {
   LlmBatchV2Counts,
   LlmBatchV2Error,
@@ -49,12 +50,8 @@ import type {
   LlmUsageData,
 } from "@cinatra-ai/sdk-extensions/llm-provider-adapter-contract";
 
-/**
- * Anthropic requires `max_tokens` on every Messages request; the Batches API is
- * no exception. Mirrors the adapter's own non-batch default so a batch request
- * and a synchronous one with the same descriptor behave identically.
- */
-export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = 4096;
+/** The answer's limit when a descriptor names none: the one of a non-batch call. */
+export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
 
 // ---------------------------------------------------------------------------
 // Request side
@@ -65,15 +62,18 @@ export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = 4096;
  *
  * `system` rides the top-level Messages `system` field (Anthropic has no
  * "system role" message), and `output_config.format` carries the
- * already-sanitized JSON Schema.
+ * already-sanitized JSON Schema. The output limit, the effort and whether a
+ * temperature is sent depend on the model (`../model-rules`).
  */
 export function toAnthropicBatchRequest(
   request: LlmBatchV2Request,
   fallbackModel: string,
 ): BatchCreateParams.Request {
+  const model = request.model || fallbackModel;
+  const effort = effortFor(model);
   const params: Record<string, unknown> = {
-    model: request.model ?? fallbackModel,
-    max_tokens: request.maxTokens ?? ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS,
+    model,
+    max_tokens: outputLimitFor(model, request.maxTokens ?? ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS),
     messages: request.messages.map((message) => ({
       role: message.role,
       content: message.content,
@@ -82,14 +82,17 @@ export function toAnthropicBatchRequest(
   if (typeof request.system === "string" && request.system.length > 0) {
     params.system = request.system;
   }
-  if (request.temperature !== undefined) {
+  if (request.temperature !== undefined && takesTemperature(model)) {
     params.temperature = request.temperature;
   }
-  if (request.outputSchema !== undefined) {
-    // VERBATIM — the schema was sanitized core-side. Same slot the non-batch
-    // structured path uses.
+  if (effort || request.outputSchema !== undefined) {
     params.output_config = {
-      format: { type: "json_schema", schema: request.outputSchema },
+      ...(effort ? { effort } : {}),
+      // VERBATIM — the schema was sanitized core-side. Same slot the non-batch
+      // structured path uses.
+      ...(request.outputSchema === undefined
+        ? {}
+        : { format: { type: "json_schema", schema: request.outputSchema } }),
     };
   }
   return {

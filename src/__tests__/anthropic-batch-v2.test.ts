@@ -125,6 +125,7 @@ describe("toAnthropicBatchRequest — neutral descriptor → inline native reque
         model: "claude-sonnet-4-6",
         max_tokens: ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS,
         messages: [{ role: "user", content: "hi" }],
+        output_config: { effort: "medium" },
         system: "You are terse.",
       },
     });
@@ -134,7 +135,7 @@ describe("toAnthropicBatchRequest — neutral descriptor → inline native reque
     const native = toAnthropicBatchRequest(
       {
         customId: "row-1",
-        model: "claude-opus-4-7",
+        model: "claude-opus-4-6",
         maxTokens: 256,
         temperature: 0.1,
         messages: [{ role: "user", content: "hi" }],
@@ -142,7 +143,7 @@ describe("toAnthropicBatchRequest — neutral descriptor → inline native reque
       "claude-sonnet-4-6",
     );
     expect(native.params).toMatchObject({
-      model: "claude-opus-4-7",
+      model: "claude-opus-4-6",
       max_tokens: 256,
       temperature: 0.1,
     });
@@ -167,16 +168,28 @@ describe("toAnthropicBatchRequest — neutral descriptor → inline native reque
     expect(params.output_config.format.schema).toBe(outputSchema);
   });
 
-  it("omits system / temperature / output_config entirely when unset", () => {
+  it("omits system / temperature entirely when unset, and output_config when the model takes no effort", () => {
     const native = toAnthropicBatchRequest(
       { customId: "row-1", messages: [{ role: "user", content: "hi" }] },
-      "claude-sonnet-4-6",
+      "claude-haiku-4-5-20251001",
     );
     expect(Object.keys(native.params as unknown as object).sort()).toEqual([
       "max_tokens",
       "messages",
       "model",
     ]);
+  });
+
+  it("gives a model that thinks room for it and sends no temperature that it refuses", () => {
+    const params = (model: string) =>
+      toAnthropicBatchRequest(
+        { customId: "r", model, maxTokens: 80, temperature: 0.1, messages: [{ role: "user", content: "hi" }] },
+        "",
+      ).params as unknown as Record<string, unknown>;
+    expect(params("claude-opus-5-6")).toMatchObject({ max_tokens: 16_080, output_config: { effort: "medium" } });
+    expect(params("claude-opus-5-6")).not.toHaveProperty("temperature");
+    expect(params("claude-opus-4-7")).toMatchObject({ max_tokens: 80 });
+    expect(params("claude-opus-4-7")).not.toHaveProperty("temperature");
   });
 
   it("preserves multi-turn conversations in order", () => {
@@ -416,6 +429,7 @@ describe("adapter.batchV2 — the wired Message Batches surface", () => {
             model: "claude-sonnet-4-6",
             max_tokens: ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS,
             messages: [{ role: "user", content: "hi" }],
+            output_config: { effort: "medium" },
             system: "S",
           },
         },
@@ -425,6 +439,7 @@ describe("adapter.batchV2 — the wired Message Batches surface", () => {
             model: "claude-sonnet-4-6",
             max_tokens: 32,
             messages: [{ role: "user", content: "yo" }],
+            output_config: { effort: "medium" },
           },
         },
       ],

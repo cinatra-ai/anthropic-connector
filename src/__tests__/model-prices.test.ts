@@ -13,6 +13,7 @@ import { register } from "../register";
 // Every model the connector offers. Each states the batch multiplier and nothing
 // else: the text price comes from the price list.
 const PINNED = [
+  "claude-opus-5-6",
   "claude-opus-4-7",
   "claude-opus-4",
   "claude-sonnet-4-6",

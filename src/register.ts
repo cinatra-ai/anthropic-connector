@@ -51,6 +51,8 @@ import { getAnthropicLoggingSettings, writeAnthropicLogFile } from "./telemetry"
 // cinatra.llmProvider ABI v2 native-skills probe (cinatra-ai/cinatra#2093).
 import { probeNativeSkills } from "./native-skills-probe";
 import { ANTHROPIC_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
+import { resolveClaudeDefaultModel } from "./latest-model";
+import { DECLARED_DEFAULT_CLAUDE_MODEL } from "./model-rules";
 import { readAnthropicModelPrices } from "./model-prices";
 
 import {
@@ -250,7 +252,8 @@ export function register(ctx: ExtensionHostContext): void {
       saveDefaultModel: (model: string) => saveDefaultClaudeModel(model as ClaudeModel),
       saveAPISettings: (input: { apiKey: string }) => saveAnthropicAPISettings(input),
       clearAPISettings: () => clearAnthropicAPISettings(),
-      models: CLAUDE_MODELS,
+      // With the declared default, which `getDefaultModel` answers without a choice.
+      models: [DECLARED_DEFAULT_CLAUDE_MODEL, ...CLAUDE_MODELS],
       // The prices this connector states for its models (cinatra#5066).
       readPricing: () => readAnthropicModelPrices(),
       // Logging authority cutover (cinatra#1715 D2, core PR #1969): the host's
@@ -297,7 +300,11 @@ export function register(ctx: ExtensionHostContext): void {
       providerId: "anthropic",
       createAdapter: async () => {
         const connection = await getConfiguredAnthropicConnection();
-        return connection ? createAnthropicProviderAdapter(connection) : null;
+        if (!connection) return null;
+        // The adapter keeps this model. The host asks for a new adapter for every
+        // task, so a newer model counts from the next task on.
+        const defaultModel = await resolveClaudeDefaultModel(connection);
+        return createAnthropicProviderAdapter({ ...connection, defaultModel });
       },
     } satisfies LlmProviderAdapterSurface,
   });
