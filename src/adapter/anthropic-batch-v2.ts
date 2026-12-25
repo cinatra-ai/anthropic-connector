@@ -61,35 +61,37 @@ export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
 /**
  * How an answer is read depends on whether its request had an output schema, and a
  * result row gives back nothing of the request but its id. So the id sent to the
- * provider says it (cinatra-ai/cinatra#7055): a request with a schema ends in
- * `WITH_SCHEMA`. One without keeps its id, unless that id ends like a marked one;
- * then it gets `WITHOUT_SCHEMA`. A row takes the mark off again, so the host sees
- * its own id. A row of a batch from before this rule has no mark and is read as
- * before.
+ * provider says it (cinatra-ai/cinatra#7055): the id of a request with a schema gets
+ * this mark in front, with a version. A row takes it off again, so the host sees its
+ * own id. Every other id is sent and given back unchanged and its answer is read as
+ * before, also in a batch that was sent before this rule.
+ *
+ * An id of the host can never be taken for a marked one: its one caller sends 32
+ * hexadecimal digits, and another id that begins with the mark is refused here.
  */
-const WITH_SCHEMA = "_json";
-const WITHOUT_SCHEMA = "_text";
+const WITH_SCHEMA = "cinatra-v1-json-";
 
-/** "custom_id ... Must be 1 to 64 characters",
+/** "custom_id" takes 1 to 64 letters, digits, hyphens and underscores,
  *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
 const MAX_ID_LENGTH = 64;
 
 function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
-  const endsLikeMarked = customId.endsWith(WITH_SCHEMA) || customId.endsWith(WITHOUT_SCHEMA);
-  const mark = outputSchema !== undefined ? WITH_SCHEMA : endsLikeMarked ? WITHOUT_SCHEMA : "";
-  if (mark && customId.length + mark.length > MAX_ID_LENGTH) {
+  if (customId.startsWith(WITH_SCHEMA)) {
+    throw new Error(`The batch request id "${customId}" begins with "${WITH_SCHEMA}", which this connector keeps for itself.`);
+  }
+  if (outputSchema === undefined) return customId;
+  if (WITH_SCHEMA.length + customId.length > MAX_ID_LENGTH) {
     throw new Error(
       `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ` +
-        `${MAX_ID_LENGTH - mark.length} characters.`,
+        `${MAX_ID_LENGTH - WITH_SCHEMA.length} characters.`,
     );
   }
-  return customId + mark;
+  return WITH_SCHEMA + customId;
 }
 
 function readId(id: string): { customId: string; hasSchema: boolean } {
-  const hasSchema = id.endsWith(WITH_SCHEMA);
-  const marked = hasSchema || id.endsWith(WITHOUT_SCHEMA);
-  return { customId: marked ? id.slice(0, -WITH_SCHEMA.length) : id, hasSchema };
+  const hasSchema = id.startsWith(WITH_SCHEMA);
+  return { customId: hasSchema ? id.slice(WITH_SCHEMA.length) : id, hasSchema };
 }
 
 // ---------------------------------------------------------------------------

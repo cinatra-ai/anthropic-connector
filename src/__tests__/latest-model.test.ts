@@ -658,10 +658,9 @@ describe("an answer in a JSON format", () => {
       { customId: "with", outputSchema },
       { customId: "unfit", outputSchema },
       { customId: "without" },
-      // Ids that end like a marked one stay apart from the marked ones.
-      { customId: "with_json" },
-      { customId: "with_text" },
-      { customId: "with_text".repeat(6), outputSchema },
+      // The longest id with a schema, and one the host sends.
+      { customId: "w".repeat(48), outputSchema },
+      { customId: "0123456789abcdef".repeat(2), outputSchema },
     ];
     const batch = {
       id: "b",
@@ -677,7 +676,7 @@ describe("an answer in a JSON format", () => {
         custom_id,
         result: {
           type: "succeeded",
-          message: message(blocks, custom_id.startsWith("unfit") ? "schema_enforcement_failed" : "end_turn"),
+          message: message(blocks, custom_id.endsWith("unfit") ? "schema_enforcement_failed" : "end_turn"),
         },
       }));
       return new Response(rows.map((row) => JSON.stringify(row)).join("\n"));
@@ -688,29 +687,38 @@ describe("an answer in a JSON format", () => {
     sent = (requests[0].requests as Array<{ custom_id: string }>).map(({ custom_id }) => custom_id);
     expect(new Set(sent).size).toBe(asked.length);
     expect(sent.every((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))).toBe(true);
-    // An id without need for a mark stays as it is, as in a batch from before the mark.
     expect(sent[2]).toBe("without");
+    // Rows of a batch that was sent before the mark, with ids of any form.
+    const former = ["order", "order_json", "order_text", "json-order", "cinatra-v1-order"];
+    sent = [...sent, ...former];
     await startProcess();
     const rows = await (await createAdapter())!.batchV2!.download("b");
     expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual([
       ["with", '{"a":1}'],
       ["unfit", null],
       ["without", '{"a":{"a":1}'],
-      ["with_json", '{"a":{"a":1}'],
-      ["with_text", '{"a":{"a":1}'],
-      ["with_text".repeat(6), '{"a":1}'],
+      ["w".repeat(48), '{"a":1}'],
+      ["0123456789abcdef".repeat(2), '{"a":1}'],
+      ...former.map((id) => [id, '{"a":{"a":1}']),
     ]);
   });
 
   it("of batch work needs an id with room for the mark, and says so before anything is sent", async () => {
     const submit = async (length: number, over: Record<string, unknown>) =>
       (await createAdapter())!.batchV2!.submit({
-        requests: [{ customId: "i".repeat(length), messages: [{ role: "user", content: "u" }], ...over }],
+        requests: [
+          { customId: "first", messages: [{ role: "user", content: "u" }] },
+          { customId: "i".repeat(length), messages: [{ role: "user", content: "u" }], ...over },
+        ],
       });
     answer = () => json({ id: "b", processing_status: "in_progress" });
-    await expect(submit(60, { outputSchema })).rejects.toThrow("at most 59 characters");
+    await expect(submit(49, { outputSchema })).rejects.toThrow("at most 48 characters");
+    // The mark itself is not for an id of the caller, with a schema or without.
+    for (const over of [{}, { outputSchema }]) {
+      await expect(submit(1, { customId: "cinatra-v1-json-x", ...over })).rejects.toThrow("keeps for itself");
+    }
     expect(requests).toEqual([]);
-    await submit(59, { outputSchema });
+    await submit(48, { outputSchema });
     await submit(64, {});
     expect(requests).toHaveLength(2);
   });
