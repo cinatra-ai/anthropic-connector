@@ -23,6 +23,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Changed: a save that does not change the model leaves the choice as it is. A new model must stand in the key's own list, else the page says why it was not changed. Before, a model outside a fixed list was ignored without a word.
 - Fixed: a model list that holds a blank name counts as unreadable.
 - Fixed: every error that leaves the adapter is free of the key, also one at the end of a stream or in the rows of a batch, and also when the key was saved with blanks around it. A stream whose end fails reports that to its caller.
+- Added: the manifest states that the saved connection serves the whole installation (`installationWideConnectionKeys`).
 
 ## 0.1.8
 - Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
