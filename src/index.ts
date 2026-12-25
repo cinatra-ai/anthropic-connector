@@ -46,8 +46,8 @@ function extractApiKey(credentials: unknown): string | null {
 export { registerAnthropicConnector } from "./deps";
 export type { AnthropicConnectorDeps } from "./deps";
 
-// The models the select of this connector's setup page offers. The default of a
-// connection without a chosen model does not come from here (./latest-model).
+// Models this connector names to the host. The select of its setup page takes the key's
+// own list, and the default comes from there as well (./latest-model).
 //
 // NOTE on the two Anthropic model lists: this connector UI list and
 // `ALLOWED_MODEL_IDS.anthropic` in `packages/agents/src/llm-provider-policy.ts`
@@ -67,7 +67,7 @@ export type ClaudeModel = (typeof CLAUDE_MODELS)[number];
 export type AnthropicAPISettings = {
   apiKey?: string;
   lastSavedAt?: string;
-  defaultModel?: ClaudeModel;
+  defaultModel?: string;
   mcpMode?: "native" | "function-tools";
   promptCachingEnabled?: boolean;
 };
@@ -105,20 +105,13 @@ export function getDefaultClaudeModel(): string {
   return readSettings().defaultModel || DECLARED_DEFAULT_CLAUDE_MODEL;
 }
 
-export function saveDefaultClaudeModel(model: ClaudeModel) {
-  const current = readSettings();
-  writeSettings({ ...current, defaultModel: model });
+/** Keeps the model a person chose, or ends the choice when none is given. */
+export function saveDefaultClaudeModel(defaultModel: string | undefined) {
+  writeSettings({ ...readSettings(), defaultModel });
 }
 
-/**
- * The RAW persisted default model (unresolved — `undefined` when the admin has
- * never chosen one), distinct from `getDefaultClaudeModel()` which answers the
- * declared default then. The schema-config save action reads this to decide whether
- * an incoming DECLARED-DEFAULT model value is an explicit choice or an
- * un-prepopulated form re-submitting the declared default (keep persisted, no
- * clobber).
- */
-export function getPersistedDefaultClaudeModel(): ClaudeModel | undefined {
+/** The model a person chose; undefined when nobody has. */
+export function getPersistedDefaultClaudeModel(): string | undefined {
   return readSettings().defaultModel;
 }
 

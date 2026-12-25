@@ -13,6 +13,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed: in a file input, and in a plain call without native MCP servers and provider-side skills, an answer in a JSON format is read from the last text block, and one that does not fit the schema has no text. A call with one of these two and batch work read all text blocks as before.
 - Fixed: a model the provider no longer offers is an error with status 404 also when native MCP is used, without a second try.
 - Fixed: the probe of provider-side skills uses the same model as the calls, and its time limit covers the read of the model list.
+- Added: the select of the default model on the setup page offers the models the key's own list names, without previews and models on their way out, and "Latest" with the model it stands for. A chosen model comes first. "Latest" ends a choice.
+- Changed: a save that does not change the model leaves the choice as it is. A new model must stand in the key's own list, else the page says why it was not changed. Before, a model outside a fixed list was ignored without a word.
+- Fixed: the select loads its options after the first key is saved, without a reload of the page.
+- Fixed: a model list that holds a blank name counts as unreadable.
+- Fixed: every error that leaves the adapter is free of the key, also one at the end of a stream or in the rows of a batch, and also when the key was saved with blanks around it. A stream whose end fails reports that to its caller.
 
 ## 0.1.8
 - Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.

@@ -124,17 +124,12 @@
           "description": "Create a key at console.anthropic.com. Write-only — the stored value is never shown again."
         },
         {
-          "kind": "select",
+          "kind": "dynamic-select-options",
           "key": "defaultModel",
           "label": "Default model",
-          "defaultValue": "claude-sonnet-4-6",
-          "description": "The default Claude model agents use unless an agent overrides it.",
-          "options": [
-            { "value": "claude-opus-4-7", "label": "Claude Opus 4.7" },
-            { "value": "claude-opus-4", "label": "Claude Opus 4" },
-            { "value": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6" },
-            { "value": "claude-haiku-4-5-20251001", "label": "Claude Haiku 4.5" }
-          ]
+          "optionsAction": "listModels",
+          "placeholder": "Save a working key first, then choose the default model.",
+          "description": "The default Claude model agents use unless an agent overrides it."
         },
         {
           "kind": "named-action",

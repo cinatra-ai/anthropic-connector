@@ -56,9 +56,10 @@ function registeredHandler(actionId: string, guard: Guard): Handler {
       write: () => {},
       delete: () => {},
     }),
+    "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "nango-system": port("nango", {
       isNangoConfigured: () => true,
-      getPrimarySavedNangoConnection: () => null,
+      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "claude-config", connectionId: "claude-connection" }),
       ensureNangoIntegration: async () => ({}),
       importNangoConnection: async () => ({}),
       getNangoCredentials: async () => ({ apiKey: API_KEY }),
@@ -96,7 +97,7 @@ function registeredHandler(actionId: string, guard: Guard): Handler {
 }
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", port("network", { fetch: async () => new Response("{}") }).fetch);
+  vi.stubGlobal("fetch", port("network", { fetch: async () => Response.json({ data: [{ id: "claude-opus-4-7" }], has_more: false }) }).fetch);
 });
 
 afterEach(() => {
