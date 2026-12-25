@@ -285,6 +285,8 @@ export function register(ctx: ExtensionHostContext): void {
       createAdapter: async () => {
         const connection = await getConfiguredAnthropicConnection();
         if (!connection) return null;
+        // An adapter keeps its model: the host asks for a new adapter for every task, so
+        // this is the daily look at the list, and what `defaultModel` says is what is called.
         const defaultModel = await resolveClaudeDefaultModel(connection);
         return createAnthropicProviderAdapter({ ...connection, defaultModel });
       },

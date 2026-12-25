@@ -378,7 +378,8 @@ describe("effort and output limit of a call", () => {
     // The SDK refuses a larger limit without streaming.
     ["claude-opus-5-6", 5_334, 21_334, true],
     ["claude-opus-5-6", 120_000, 128_000, true],
-    ["claude-opus-5-6", 200_000, 200_000, true],
+    // No more than the model gives, whatever the caller names.
+    ["claude-opus-5-6", 200_000, 128_000, true],
     ["claude-sonnet-4-6", 80, 80, undefined],
     ["something-else", undefined, 4096, undefined],
   ])("%s with an answer limit of %s is sent %s, streamed: %s", async (model, maxTokens, limit, streamed) => {
@@ -457,6 +458,51 @@ describe("an answer that did not end by itself", () => {
     expect(requests).toHaveLength(1);
   });
 
+  describe("because its turn was paused", () => {
+    const paused = message([text("half")], "pause_turn");
+    const native = [{ type: "mcp", server_label: "m", server_url: "https://mcp.example.com" }] as never;
+    /** Pauses the first turn and ends the second. */
+    const resumed = (body: Record<string, unknown>) =>
+      answerWith(requests.length === 1 ? paused : message([text("whole")]))(body);
+
+    it.each([
+      ["plain", undefined],
+      ["with native MCP", native],
+    ])("goes on in the next step, and is unfinished without one: %s", async (_case, given) => {
+      const adapter = (await createAdapter())!;
+      answer = resumed;
+      expect(await adapter.generate({ system: "s", prompt: "u", tools: given, maxSteps: 2 })).toMatchObject({
+        text: "whole",
+        status: "completed",
+      });
+      expect(requests).toHaveLength(2);
+      answer = answerWith(paused);
+      expect(await adapter.generate({ system: "s", prompt: "u", tools: given })).toMatchObject({
+        text: "half",
+        status: "incomplete",
+        incompleteReason: "pause_turn",
+      });
+    });
+
+    it.each([
+      ["plain", undefined],
+      ["with native MCP", native],
+    ])("goes on in a stream, and is an error after its last step: %s", async (_case, given) => {
+      const adapter = (await createAdapter())!;
+      answer = resumed;
+      const heard = listeners();
+      await adapter.stream({ system: "s", messages: [], tools: given, ...heard });
+      expect(heard.onTextDelta.mock.calls).toEqual([["half"], ["whole"]]);
+      expect(heard.onError).not.toHaveBeenCalled();
+      expect(requests).toHaveLength(2);
+      answer = answerWith(paused);
+      await adapter.stream({ system: "s", messages: [], tools: given, maxSteps: 2, ...heard });
+      expect(heard.onError).toHaveBeenCalledTimes(1);
+      expect(heard.onError.mock.calls[0][0].message).toContain("pause_turn");
+      expect(requests).toHaveLength(4);
+    });
+  });
+
   it("is not what a complete answer is taken for", async () => {
     const heard = listeners();
     const adapter = (await createAdapter())!;
@@ -481,6 +527,21 @@ describe("an answer in a JSON format", () => {
     ).toBe('{"a":1}');
     // Without a format the blocks are one text.
     expect((await adapter.generate({ system: "s", prompt: "u" })).text).toBe('{"a":{"a":1}');
+  });
+
+  it("is never the text of an earlier step", async () => {
+    const tools = [{ name: "look", description: "d", parameters: { type: "object" }, execute: async () => ({}) }];
+    answer = (body) =>
+      answerWith(requests.length === 1 ? message([text("I look first."), toolUse], "tool_use") : message([], "refusal"))(body);
+    const result = await (await createAdapter())!.generate({
+      system: "s",
+      prompt: "u",
+      outputSchema,
+      tools: tools as never,
+      maxSteps: 2,
+    });
+    expect(result).toMatchObject({ text: null, status: "incomplete", incompleteReason: "refusal" });
+    expect(requests).toHaveLength(2);
   });
 
   it("has no text when it does not fit the schema", async () => {

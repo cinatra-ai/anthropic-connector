@@ -488,8 +488,9 @@ async function wholeMessage(
     : messages.create(body as never, options))) as Message;
 }
 
-/** The stop reasons of an answer that the model ended itself or that goes on in the next step. */
-const REGULAR_STOP_REASONS: readonly string[] = ["end_turn", "stop_sequence", "tool_use", "pause_turn"];
+/** The stop reasons of an answer that the model ended itself. A paused turn (`pause_turn`)
+ *  goes on in the next step; as the last answer of a call it is unfinished. */
+const REGULAR_STOP_REASONS: readonly string[] = ["end_turn", "stop_sequence", "tool_use"];
 
 /** How the provider ended an answer, and why when it ended it early. */
 function ending(message: unknown): { status: string; incompleteReason: string | null } {
@@ -939,8 +940,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           // Only process standard tool_use blocks — mcp_tool_use blocks (native mode) are handled server-side by Anthropic.
           const toolUseBlocks = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
-          if (textBlocks.length > 0) {
-            finalText = input.outputSchema ? jsonText(response) : textBlocks.map((b) => b.text).join("");
+          if (input.outputSchema) {
+            // Never the text of an earlier step: it is not the answer in the format.
+            finalText = jsonText(response);
+          } else if (textBlocks.length > 0) {
+            finalText = textBlocks.map((b) => b.text).join("");
           }
 
           if (response.stop_reason === "pause_turn") {
@@ -1261,8 +1265,15 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
         input.onStepEnd(step + 1);
 
-        // The answer was cut off or refused: the caller hears it as an error, because
-        // a stream has no other way to say so.
+        // A paused turn (a long web search or code execution) goes on in the next step:
+        // the accumulated messages go back, and Anthropic resumes.
+        if (finalMessage.stop_reason === "pause_turn" && step + 1 < maxSteps) {
+          messages.push({ role: "assistant", content: finalMessage.content as ContentBlockParam[] });
+          continue;
+        }
+
+        // The answer was cut off or refused, or its turn is still paused after the last
+        // step: the caller hears it as an error, because a stream has no other way to say so.
         const { incompleteReason } = ending(finalMessage);
         if (incompleteReason !== null) {
           const usage = extractAnthropicUsage(finalMessage);
@@ -1272,22 +1283,12 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         }
 
         // The container-skills beta-stream path can trigger server-side
-        // activity (mcp_tool_use blocks, pause_turn for a long code-execution
-        // turn). Mirror generate's native-path continuation so the stream does
+        // activity (mcp_tool_use blocks). Mirror generate's native-path continuation so the stream does
         // not stop before the final answer.
         if (streamUseNativeBeta) {
           const mcpToolUseBlocks = (finalMessage.content as Array<{ type: string }>).filter(
             (b) => b.type === "mcp_tool_use",
           );
-          if (finalMessage.stop_reason === "pause_turn") {
-            // Anthropic paused a long-running turn — resend accumulated
-            // messages; it resumes internally.
-            messages.push({
-              role: "assistant",
-              content: finalMessage.content as ContentBlockParam[],
-            });
-            continue;
-          }
           if (
             finalMessage.stop_reason === "tool_use" &&
             pendingToolUses.length === 0 &&
