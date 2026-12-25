@@ -1511,6 +1511,12 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       version: 2 as const,
 
       async submit(input: LlmBatchV2SubmitInput): Promise<LlmBatchV2SubmitResult> {
+        // The rows come back in any order and are told apart by this id alone.
+        const ids = new Set<string>();
+        for (const { customId } of input.requests) {
+          if (ids.has(customId)) throw new Error(`Two batch requests have the same id "${customId}".`);
+          ids.add(customId);
+        }
         // `input.metadata` is intentionally dropped: Message Batches has no
         // metadata slot, and the contract documents metadata as best-effort.
         // Silently inventing a place to stash it (a system-prompt preamble, a

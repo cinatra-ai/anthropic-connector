@@ -10,9 +10,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Changed: a caller's output limit means the answer. A model that thinks (version 5 and later) gets 16,000 tokens more for the thinking, up to its own maximum of 128,000. An answer with a limit above 21,333 tokens is streamed and collected, because the SDK refuses it otherwise.
 - Changed: an answer that did not end by itself is reported in a plain call, a file input and a stream: `status` and `incompleteReason` carry the provider's stop reason, and a stream ends with an error. That includes a paused turn that the last step did not finish; a stream now also resumes a paused turn when no native MCP server is used.
 - Changed: a batch request to a model from version 4.7 on carries no temperature, because such a model refuses it.
-- Fixed: an answer in a JSON format is read from the last text block, and one that does not fit the schema has no text. This holds for a file input, a plain call and batch work.
+- Fixed: an answer in a JSON format is read from the last text block in a file input and a plain call. An answer that does not fit its schema has no text, also in batch work.
 - Fixed: a plain call with native MCP servers or provider-side skills sends the output schema of its caller. It was left out without a word.
-- Changed: in batch work the id of a request with an output schema is sent with `cinatra-v1-json-` in front, which the result rows do not show to the host. Such an id can have at most 48 characters, and no id can begin with that mark. Every other id, also in a batch sent before, stays as it is.
+- Fixed: a batch with two requests of the same id is refused before anything is sent.
 - Fixed: a model the provider no longer offers is an error with status 404 also when native MCP is used, without a second try.
 - Fixed: the probe of provider-side skills uses the same model as the calls, and its time limit covers the read of the model list.
 

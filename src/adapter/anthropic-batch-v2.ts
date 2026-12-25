@@ -38,7 +38,7 @@ import type {
   MessageBatchIndividualResponse,
   BatchCreateParams,
 } from "@anthropic-ai/sdk/resources/messages/batches";
-import { allText, jsonText } from "./answer-text";
+import { allText } from "./answer-text";
 import { DEFAULT_ANSWER_TOKENS, effortFor, outputLimitFor, takesTemperature } from "../model-rules";
 import type {
   LlmBatchV2Counts,
@@ -53,46 +53,6 @@ import type {
 
 /** The answer's limit when a descriptor names none: the one of a non-batch call. */
 export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
-
-// ---------------------------------------------------------------------------
-// The id of a request
-// ---------------------------------------------------------------------------
-
-/**
- * How an answer is read depends on whether its request had an output schema, and a
- * result row gives back nothing of the request but its id. So the id sent to the
- * provider says it (cinatra-ai/cinatra#7055): the id of a request with a schema gets
- * this mark in front, with a version. A row takes it off again, so the host sees its
- * own id. Every other id is sent and given back unchanged and its answer is read as
- * before, also in a batch that was sent before this rule.
- *
- * An id of the host can never be taken for a marked one: its one caller sends 32
- * hexadecimal digits, and another id that begins with the mark is refused here.
- */
-const WITH_SCHEMA = "cinatra-v1-json-";
-
-/** "custom_id" takes 1 to 64 letters, digits, hyphens and underscores,
- *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
-const MAX_ID_LENGTH = 64;
-
-function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
-  if (customId.startsWith(WITH_SCHEMA)) {
-    throw new Error(`The batch request id "${customId}" begins with "${WITH_SCHEMA}", which this connector keeps for itself.`);
-  }
-  if (outputSchema === undefined) return customId;
-  if (WITH_SCHEMA.length + customId.length > MAX_ID_LENGTH) {
-    throw new Error(
-      `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ` +
-        `${MAX_ID_LENGTH - WITH_SCHEMA.length} characters.`,
-    );
-  }
-  return WITH_SCHEMA + customId;
-}
-
-function readId(id: string): { customId: string; hasSchema: boolean } {
-  const hasSchema = id.startsWith(WITH_SCHEMA);
-  return { customId: hasSchema ? id.slice(WITH_SCHEMA.length) : id, hasSchema };
-}
 
 // ---------------------------------------------------------------------------
 // Request side
@@ -137,7 +97,7 @@ export function toAnthropicBatchRequest(
     };
   }
   return {
-    custom_id: sentId(request),
+    custom_id: request.customId,
     params: params as unknown as MessageCreateParamsNonStreaming,
   };
 }
@@ -290,7 +250,7 @@ function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageDat
  * status, which is precisely why the neutral contract models them per request.
  */
 export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV2Outcome {
-  const { customId, hasSchema } = readId(row.custom_id);
+  const customId = row.custom_id;
   const result = row.result;
   switch (result.type) {
     case "succeeded": {
@@ -304,7 +264,9 @@ export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV
       return {
         customId,
         status: "succeeded",
-        text: hasSchema ? jsonText(message) : allText(message),
+        // The row does not say whether its request had an output schema, and need not:
+        // a batch request has no tools, so its answer has no text around a tool call.
+        text: allText(message),
         model: typeof message.model === "string" ? message.model : null,
         ...(usage === undefined ? {} : { usage }),
         stopReason: message.stop_reason ?? null,

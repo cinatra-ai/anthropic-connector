@@ -652,75 +652,66 @@ describe("an answer in a JSON format", () => {
     });
   });
 
-  it("of batch work is the last text block of a row whose request had a schema, also after a restart", async () => {
-    const blocks = [text('{"a":'), text('{"a":1}')];
-    const asked = [
-      { customId: "with", outputSchema },
-      { customId: "unfit", outputSchema },
-      { customId: "without" },
-      // The longest id with a schema, and one the host sends.
-      { customId: "w".repeat(48), outputSchema },
-      { customId: "0123456789abcdef".repeat(2), outputSchema },
-    ];
-    const batch = {
-      id: "b",
-      type: "message_batch",
-      processing_status: "ended",
-      request_counts: {},
-      results_url: "https://api.anthropic.com/v1/messages/batches/b/results",
-    };
-    let sent: string[] = [];
-    answer = (body, path) => {
-      if (!path.endsWith("/results")) return json(batch);
-      const rows = sent.map((custom_id) => ({
-        custom_id,
-        result: {
-          type: "succeeded",
-          message: message(blocks, custom_id.endsWith("unfit") ? "schema_enforcement_failed" : "end_turn"),
-        },
-      }));
-      return new Response(rows.map((row) => JSON.stringify(row)).join("\n"));
-    };
-    await (await createAdapter())!.batchV2!.submit({
-      requests: asked.map((request) => ({ ...request, messages: [{ role: "user", content: "u" }] })),
-    });
-    sent = (requests[0].requests as Array<{ custom_id: string }>).map(({ custom_id }) => custom_id);
-    expect(new Set(sent).size).toBe(asked.length);
-    expect(sent.every((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))).toBe(true);
-    expect(sent[2]).toBe("without");
-    // Rows of a batch that was sent before the mark, with ids of any form.
-    const former = ["order", "order_json", "order_text", "json-order", "cinatra-v1-order"];
-    sent = [...sent, ...former];
-    await startProcess();
-    const rows = await (await createAdapter())!.batchV2!.download("b");
-    expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual([
-      ["with", '{"a":1}'],
-      ["unfit", null],
-      ["without", '{"a":{"a":1}'],
-      ["w".repeat(48), '{"a":1}'],
-      ["0123456789abcdef".repeat(2), '{"a":1}'],
-      ...former.map((id) => [id, '{"a":{"a":1}']),
-    ]);
-  });
+  describe("of batch work", () => {
+    const requestOf = (customId: string, over: Record<string, unknown> = {}) =>
+      ({ customId, messages: [{ role: "user", content: "u" }], ...over }) as never;
 
-  it("of batch work needs an id with room for the mark, and says so before anything is sent", async () => {
-    const submit = async (length: number, over: Record<string, unknown>) =>
-      (await createAdapter())!.batchV2!.submit({
-        requests: [
-          { customId: "first", messages: [{ role: "user", content: "u" }] },
-          { customId: "i".repeat(length), messages: [{ role: "user", content: "u" }], ...over },
-        ],
+    it("is asked for under the very id of the caller, whatever its form", async () => {
+      answer = () => json({ id: "b", processing_status: "in_progress" });
+      const ids = ["order", "cinatra-v1-json-order", "i".repeat(64)];
+      await (await createAdapter())!.batchV2!.submit({ requests: ids.map((id) => requestOf(id, { outputSchema })) });
+      expect(requests[0].requests).toEqual(
+        ids.map((custom_id) => ({
+          custom_id,
+          params: expect.objectContaining({ output_config: { effort: "medium", format: { type: "json_schema", schema: outputSchema } } }),
+        })),
+      );
+      // Such a request has no tools, so its answer is one text.
+      expect((requests[0].requests as Array<{ params: object }>)[0].params).not.toHaveProperty("tools");
+    });
+
+    it("is refused before anything is sent when two requests have the same id", async () => {
+      const submitted = (await createAdapter())!.batchV2!.submit({
+        requests: [requestOf("order", { outputSchema }), requestOf("other"), requestOf("order")],
       });
-    answer = () => json({ id: "b", processing_status: "in_progress" });
-    await expect(submit(49, { outputSchema })).rejects.toThrow("at most 48 characters");
-    // The mark itself is not for an id of the caller, with a schema or without.
-    for (const over of [{}, { outputSchema }]) {
-      await expect(submit(1, { customId: "cinatra-v1-json-x", ...over })).rejects.toThrow("keeps for itself");
-    }
-    expect(requests).toEqual([]);
-    await submit(48, { outputSchema });
-    await submit(64, {});
-    expect(requests).toHaveLength(2);
+      await expect(submitted).rejects.toThrow('Two batch requests have the same id "order".');
+      expect(requests).toEqual([]);
+    });
+
+    it("is read from the row alone, and a row with odd content does not end the download", async () => {
+      const contents: Array<[string, unknown, string?]> = [
+        ["json", [text('{"a":1}')]],
+        ["unfit", [text("{}")], "schema_enforcement_failed"],
+        ["text", [text("one "), text("two")]],
+        ["no-list", "odd"],
+        ["nothing", null],
+        ["null-block", [null, text("rest")]],
+      ];
+      answer = (_body, path) =>
+        path.endsWith("/results")
+          ? new Response(
+              contents
+                .map(([custom_id, content, stop = "end_turn"]) =>
+                  JSON.stringify({ custom_id, result: { type: "succeeded", message: { ...message([], stop), content } } }),
+                )
+                .join("\n"),
+            )
+          : json({
+              id: "b",
+              processing_status: "ended",
+              results_url: "https://api.anthropic.com/v1/messages/batches/b/results",
+            });
+      const rows = await (await createAdapter())!.batchV2!.download("b");
+      expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual([
+        ["json", '{"a":1}'],
+        ["unfit", null],
+        ["text", "one two"],
+        ["no-list", null],
+        ["nothing", null],
+        ["null-block", "rest"],
+      ]);
+      expect(rows[1]).toMatchObject({ stopReason: "schema_enforcement_failed" });
+    });
   });
 
   it("is the last text block", async () => {
