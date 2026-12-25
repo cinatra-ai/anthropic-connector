@@ -33,6 +33,12 @@ const NEWER = [entry("claude-opus-9-1"), ...LISTED];
 type Settings = { defaultModel?: string; mcpMode?: string };
 
 let apiKey: string | undefined;
+/** The key in the connection service, or the error of asking for it. */
+let serviceKey: string | Error | undefined;
+/** The key that service keeps in its cache. */
+let cachedServiceKey: string | undefined;
+/** How the connection service takes a new key. */
+let importing: (key: string) => Promise<void>;
 let settings: Settings;
 /** What the provider lists, or its whole answer. */
 let listed: ListedClaudeModel[] | "unreadable" | (() => Response);
@@ -121,17 +127,27 @@ async function startProcess() {
       write: (_key: string, value: Settings) => {
         settings = JSON.parse(JSON.stringify(value));
       },
+      // The row of an older version, which holds a key.
       delete: () => {
-        settings = {};
+        apiKey = undefined;
       },
     },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "@cinatra-ai/host:extension-action-guard": { require: async () => {} },
     "nango-system": {
-      isNangoConfigured: () => false,
-      getPrimarySavedNangoConnection: () => null,
-      providerConfigKeys: {},
-      connectionIds: {},
+      isNangoConfigured: () => true,
+      getPrimarySavedNangoConnection: () => (serviceKey ? { providerConfigKey: "p", connectionId: "c" } : null),
+      // Answers from its cache unless the caller asks for a fresh read, as the real one does.
+      getNangoCredentials: async (_provider: string, _connection: string, opts?: { forceRefresh?: boolean }) => {
+        if (serviceKey instanceof Error) throw serviceKey;
+        if (opts?.forceRefresh || cachedServiceKey === undefined) cachedServiceKey = serviceKey;
+        return { apiKey: cachedServiceKey };
+      },
+      providerConfigKeys: { claude: "p" },
+      connectionIds: { claude: "c" },
+      ensureNangoIntegration: async () => {},
+      importNangoConnection: (input: { credentials: { apiKey: string } }) => importing(input.credentials.apiKey),
+      saveNangoConnectionRecord: async () => {},
     },
   };
   register({
@@ -160,6 +176,11 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["performance"] });
   vi.spyOn(console, "warn").mockImplementation(() => {});
   apiKey = "made-up-key";
+  serviceKey = undefined;
+  cachedServiceKey = undefined;
+  importing = async (key) => {
+    serviceKey = key;
+  };
   settings = { mcpMode: "native" };
   listed = LISTED;
   listGate = Promise.resolve();
@@ -180,7 +201,8 @@ beforeEach(async () => {
     }
     // Refuses a key that cannot be sent, as the real one does.
     new Headers(init?.headers);
-    requests.push(JSON.parse(String(init?.body ?? "{}")));
+    // A file is sent as a form.
+    requests.push(typeof init?.body === "string" ? JSON.parse(init.body) : {});
     return answer(requests[requests.length - 1], new URL(String(input)).pathname);
   });
   await startProcess();
@@ -340,7 +362,7 @@ describe("the default model of a connection without a chosen model", () => {
     await expect(listModels("made-up-key")).rejects.toMatchObject({
       name: "ModelListError",
       status: 503,
-      message: "Anthropic refused to list its models (HTTP 503). Check the API key.",
+      message: "Anthropic refused to list its models (HTTP 503). Try again later.",
     });
     await defaultModel();
     expect(listReads).toHaveLength(1);
@@ -376,12 +398,123 @@ describe("a chosen model", () => {
     expect(listReads).toEqual([]);
   });
 
-  it("is what the setup page saves, as before", async () => {
-    expect(await uiAction("saveConnection", { defaultModel: "claude-opus-4-7" })).toEqual({ banner: "saved" });
-    expect(await defaultModel()).toBe("claude-opus-4-7");
-    // The page submits its declared default when it could not load the saved values.
-    await uiAction("saveConnection", { defaultModel: "claude-sonnet-4-6" });
-    expect(await defaultModel()).toBe("claude-opus-4-7");
+  it("ends when a person saves Latest, which the select offers with its model", async () => {
+    settings = { defaultModel: "claude-opus-4-1", mcpMode: "native" };
+    expect(await uiAction("currentConfig")).toEqual({ defaultModel: "claude-opus-4-1" });
+    listed = [
+      ...LISTED,
+      entry("claude-mythos-preview"),
+      entry("claude-opus-4-6", { lifecycle: "deprecated" }),
+      entry("other-model"),
+      { id: "claude-haiku-6" },
+    ];
+    const { options } = (await uiAction("listModels")) as { options: Array<{ value: string; label: string }> };
+    expect(options).toEqual([
+      // The saved choice stays selectable although the key no longer lists it.
+      { value: "claude-opus-4-1", label: "claude-opus-4-1" },
+      { value: "latest", label: "Latest (Name of claude-opus-5-6)" },
+      ...LISTED.map(({ id }) => ({ value: id, label: `Name of ${id}` })),
+      // A list without names and stages, as an older one.
+      { value: "claude-haiku-6", label: "claude-haiku-6" },
+    ]);
+    expect(await uiAction("saveConnection", { defaultModel: "latest" })).toEqual({ banner: "saved" });
+    expect(settings).toEqual({ mcpMode: "native" });
+    expect(await uiAction("currentConfig")).toEqual({ defaultModel: "latest" });
+    expect(await defaultModel()).toBe("claude-opus-5-6");
+  });
+
+  it("or Latest is the value of the form, also without a key, and the list is not read for it", async () => {
+    apiKey = undefined;
+    expect(await uiAction("currentConfig")).toEqual({ defaultModel: "latest" });
+    expect(await uiAction("listModels")).toEqual({ options: [] });
+    // The first save sends that value, and the latest model stays the default.
+    expect(await uiAction("saveConnection", { apiKey: "first-made-up-key", defaultModel: "latest" })).toEqual({ banner: "saved" });
+    expect(settings).not.toHaveProperty("defaultModel");
+    settings.defaultModel = "claude-sonnet-5-6";
+    expect(await uiAction("currentConfig")).toEqual({ defaultModel: "claude-sonnet-5-6" });
+    expect(await uiAction("saveConnection", { apiKey: "other-made-up-key", defaultModel: "claude-sonnet-5-6" })).toEqual({ banner: "saved" });
+    expect(settings.defaultModel).toBe("claude-sonnet-5-6");
+    expect(listReads).toEqual([]);
+  });
+
+  it("comes first in the select, so a form that could not load the saved values keeps it", async () => {
+    settings.defaultModel = "claude-sonnet-5-6";
+    const { options } = (await uiAction("listModels")) as { options: Array<{ value: string; label: string }> };
+    expect(options[0]).toEqual({ value: "claude-sonnet-5-6", label: "Name of claude-sonnet-5-6" });
+    expect(options.filter(({ value }) => value === "claude-sonnet-5-6")).toHaveLength(1);
+  });
+
+  it.each([
+    ["cannot be read", "unreadable" as const, "Anthropic refused to list its models (HTTP 503). Try again later."],
+    ["is refused", () => json({}, 401), "Anthropic refused to list its models (HTTP 401). Check the API key."],
+    ["names no model", [], "Anthropic's model list could not be read. Try again later."],
+    ["holds a blank name", [...LISTED, entry(" ")], "Anthropic's model list could not be read. Try again later."],
+    ["does not hold the new one", LISTED.slice(0, 1), "this API key does not list that model."],
+  ])("stays, and the page says why, when the list %s", async (_case, list, why) => {
+    settings.defaultModel = "claude-opus-5-5";
+    listed = list;
+    expect(await uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" })).toEqual({
+      banner: "error",
+      message: `The default model was not changed: ${why}`,
+    });
+    expect(settings.defaultModel).toBe("claude-opus-5-5");
+  });
+
+  it("stays when the save also holds a new key, which is saved, and the page says so", async () => {
+    settings.defaultModel = "claude-opus-5-5";
+    expect(await uiAction("saveConnection", { apiKey: "new-made-up-key", defaultModel: "claude-none-1" })).toEqual({
+      banner: "error",
+      message: "The default model was not changed: this API key does not list that model.",
+    });
+    expect(serviceKey).toBe("new-made-up-key");
+    expect(listReads).toEqual(["new-made-up-key"]);
+    expect(settings.defaultModel).toBe("claude-opus-5-5");
+  });
+
+  it("is what a person selects from the key's list", async () => {
+    expect(await uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" })).toEqual({ banner: "saved" });
+    expect(await defaultModel()).toBe("claude-sonnet-5-6");
+  });
+
+  it("is kept by a save that does not change it, without a list, and by a new key", async () => {
+    settings.defaultModel = "claude-opus-4-1";
+    listed = "unreadable";
+    expect(await uiAction("saveConnection", { defaultModel: "claude-opus-4-1" })).toEqual({ banner: "saved" });
+    expect(await uiAction("saveConnection", { apiKey: "other-made-up-key" })).toEqual({ banner: "saved" });
+    expect(settings.defaultModel).toBe("claude-opus-4-1");
+    expect(listReads).toEqual([]);
+  });
+
+  it("is offered for and checked with the key another person has just saved, not a cached one", async () => {
+    cachedServiceKey = "earlier-made-up-key";
+    serviceKey = "service-made-up-key";
+    await uiAction("listModels");
+    expect(await uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" })).toEqual({ banner: "saved" });
+    expect(listReads).toEqual(["service-made-up-key", "service-made-up-key"]);
+  });
+
+  it("is checked with the key the calls use, and not made when that key is replaced meanwhile", async () => {
+    // The row of an older version holds another key than the connection service.
+    serviceKey = "service-made-up-key";
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" });
+    await vi.waitFor(() => expect(listReads).toEqual(["service-made-up-key"]));
+    serviceKey = "other-made-up-key";
+    open();
+    expect(await saved).toEqual({ banner: "error", message: expect.stringContaining("replaced meanwhile") });
+    expect(settings).not.toHaveProperty("defaultModel");
+  });
+
+  it("an error of the service that keeps the key does not show the key", async () => {
+    serviceKey = new Error("no made-up-key");
+    await expect(uiAction("listModels")).rejects.toThrow(/^The saved Anthropic key could not be read\.$/);
+    const chosen = uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" });
+    await expect(chosen).rejects.toThrow(/^The saved Anthropic key could not be read\.$/);
+    importing = async () => Promise.reject(new Error("refused: made-up-key"));
+    const error = await uiAction("saveConnection", { apiKey: " made-up-key " }).catch((e) => e);
+    expect(error).toMatchObject({ message: "refused: [API key]" });
+    expect(inspect(error)).not.toContain("made-up-key");
   });
 });
 
@@ -785,30 +918,78 @@ it("a model the provider no longer offers is an error with status 404, also with
   expect(requests).toHaveLength(3);
 });
 
-it.each([
-  ["that quotes the key", "made-up-key"],
-  ["about a key that cannot be sent", "made-up-key\nsecond line"],
-])("an error %s does not show it, and neither does the server's log", async (_case, key) => {
-  apiKey = key;
-  settings.defaultModel = "claude-opus-4-7";
-  answer = () => json({ error: { message: "made-up-key is refused" } }, 400);
-  const adapter = (await createAdapter())!;
+describe("an error of the provider", () => {
   const tools = [{ type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }] as never;
-  const heard = listeners();
-  const errors = [
-    await adapter.generate({ system: "s", prompt: "u" }).catch((e) => e),
-    await adapter.generate({ system: "s", prompt: "u", tools }).catch((e) => e),
-    await adapter.generateWithFileInput!({ system: "s", prompt: "u", fileId: "f" }).catch((e) => e),
-    await adapter.stream({ system: "s", messages: [], ...heard }).then(() => heard.onError.mock.calls[0][0]),
-    await adapter.batchV2!.submit({ requests: [] } as never).catch((e) => e),
-    await adapter.batchV2!.retrieve("b").catch((e) => e),
-    await adapter.batchV2!.download("b").catch((e) => e),
-    await adapter.batchV2!.cancel!("b").catch((e) => e),
-  ];
-  expect(errors.every((e) => e instanceof Error)).toBe(true);
-  const shown = inspect([errors, vi.mocked(console.warn).mock.calls], { depth: 9, showHidden: true });
-  expect(shown).toContain("[API key]");
-  expect(shown).not.toMatch(/made-up-key|second line/);
+  const heardBy = async (adapter: LlmProviderAdapter) => {
+    const heard = listeners();
+    await adapter.stream({ system: "s", messages: [], ...heard });
+    return heard.onError.mock.calls[0]?.[0];
+  };
+  const thrown = (call: (adapter: LlmProviderAdapter) => Promise<unknown>) => (adapter: LlmProviderAdapter) =>
+    call(adapter).then(() => null, (error) => error);
+  const exits: Record<string, (adapter: LlmProviderAdapter) => Promise<unknown>> = {
+    generate: thrown((a) => a.generate({ system: "s", prompt: "u" })),
+    "generate with native MCP": thrown((a) => a.generate({ system: "s", prompt: "u", tools })),
+    generateWithFileInput: thrown((a) => a.generateWithFileInput!({ system: "s", prompt: "u", fileId: "f" })),
+    stream: heardBy,
+    uploadFile: thrown((a) => a.uploadFile!({ content: Buffer.from("x"), filename: "f.txt", mimeType: "text/plain" })),
+    listModels: thrown((a) => a.listModels!()),
+    "batchV2.submit": thrown((a) => a.batchV2!.submit({ requests: [] })),
+    "batchV2.retrieve": thrown((a) => a.batchV2!.retrieve("b")),
+    "batchV2.download": thrown((a) => a.batchV2!.download("b")),
+    "batchV2.cancel": thrown((a) => a.batchV2!.cancel!("b")),
+  };
+
+  it("has a test for every method through which it can leave the adapter", async () => {
+    const adapter = (await createAdapter())!;
+    const names = (surface: object, prefix = "") =>
+      Object.entries(surface).flatMap(([name, member]) => (typeof member === "function" ? [prefix + name] : []));
+    // `deleteFile` tells no error to anybody, and the older batch methods ask nothing.
+    const asking = names(adapter).filter((name) => !/^deleteFile$|Batch/.test(name));
+    expect(Object.keys(exits)).toEqual(expect.arrayContaining([...asking, ...names(adapter.batchV2!, "batchV2.")]));
+  });
+
+  it.each(
+    Object.keys(exits).flatMap((name) => [
+      [name, "that quotes the key", "made-up-key"],
+      [name, "about a key that cannot be sent", "made-up-key\nsecond line"],
+    ]),
+  )("from %s %s does not show it, and neither does the server's log", async (name, _case, key) => {
+    apiKey = key;
+    settings.defaultModel = "claude-opus-4-7";
+    listed = answer = () => json({ error: { message: "made-up-key is refused" } }, 400);
+    const error = await exits[name]((await createAdapter())!);
+    expect(error).toBeInstanceOf(Error);
+    const shown = inspect([error, vi.mocked(console.warn).mock.calls], { depth: 9, showHidden: true });
+    // An error of the list is told in this connector's own words.
+    if (name !== "listModels") expect(shown).toContain("[API key]");
+    expect(shown).not.toMatch(/made-up-key|second line/);
+  });
+
+  it("does not show the key when only the end of a stream fails, and the caller hears it", async () => {
+    const { MessageStream } = await import("@anthropic-ai/sdk/lib/MessageStream");
+    vi.spyOn(MessageStream.prototype, "finalMessage").mockRejectedValue(new Error("refused: made-up-key"));
+    expect(await heardBy((await createAdapter())!)).toMatchObject({ message: "refused: [API key]" });
+  });
+
+  it("does not show the key in a row of a batch, or when the rows break off", async () => {
+    const batch = { id: "b", processing_status: "ended", results_url: "https://api.anthropic.com/v1/messages/batches/b/results" };
+    let rows = JSON.stringify({
+      custom_id: "r",
+      result: { type: "errored", error: { type: "error", error: { type: "api_error", message: "refused: made-up-key" } } },
+    });
+    answer = (_body, path) => (path.endsWith("/results") ? new Response(rows) : json(batch));
+    const adapter = (await createAdapter())!;
+    expect(await adapter.batchV2!.download("b")).toMatchObject([{ error: { message: "refused: [API key]" } }]);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Short enough for the parser to quote the whole row.
+    rows = "made-up-key: no row";
+    const error = await exits["batchV2.download"](adapter);
+    expect(error).toBeInstanceOf(Error);
+    const shown = inspect([error, logged.mock.calls, vi.mocked(console.warn).mock.calls], { depth: 9, showHidden: true });
+    expect(shown).toContain('"[API key]: no row"');
+    expect(shown).not.toContain("made-up-key");
+  });
 });
 
 it("withoutKey cleans an error in place, its stack and its cause included, and copies the rest", () => {
@@ -823,6 +1004,9 @@ it("withoutKey cleans an error in place, its stack and its cause included, and c
   expect(withoutKey(body, "made-up-key")).toEqual({ a: ["[API key]", 1, null] });
   expect(body.a[0]).toBe("made-up-key");
   expect(withoutKey("text", undefined)).toBe("text");
+  // A key saved with blanks around it is quoted without them, and blanks alone are no key.
+  expect(withoutKey("bad key made-up-key.", " made-up-key\n")).toBe("bad key [API key].");
+  expect(withoutKey("a text", " ")).toBe("a text");
   // The runtime's own error of an aborted call has a read-only message.
   const aborted = new AbortController();
   aborted.abort();

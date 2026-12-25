@@ -10,7 +10,6 @@ import { describe, expect, it } from "vitest";
 // The package.json is the manifest the host materializes; the configSchema under
 // `cinatra` is the exact data the renderer parses.
 import pkg from "../../package.json" with { type: "json" };
-import { CLAUDE_MODELS } from "../index";
 
 const configSchema = (pkg as { cinatra?: { configSchema?: unknown } }).cinatra
   ?.configSchema;
@@ -39,16 +38,11 @@ describe("anthropic-connector cinatra.configSchema", () => {
     // secret api key.
     expect(byKind("secret").map((f) => f.key)).toContain("apiKey");
 
-    // default-model select whose options EXACTLY mirror CLAUDE_MODELS, with a
-    // defaultValue that is one of them (so the picker never falls back to an
-    // unknown value).
-    const select = byKind("select").find((f) => f.key === "defaultModel");
-    expect(select).toBeDefined();
-    const optionValues = (select!.options as Array<{ value: string }>).map(
-      (o) => o.value,
-    );
-    expect(optionValues).toEqual([...CLAUDE_MODELS]);
-    expect(optionValues).toContain(select!.defaultValue);
+    // The default model: the key's own list, and no declared default, which the form
+    // would take before the first option.
+    const select = fields.find((f) => f.key === "defaultModel");
+    expect(select).toMatchObject({ kind: "dynamic-select-options", optionsAction: "listModels" });
+    expect(select).not.toHaveProperty("defaultValue");
 
     // status-probe + readiness advisory, both referencing registered probes.
     expect(byKind("status-probe")[0]?.actionId).toBe("connectionStatus");

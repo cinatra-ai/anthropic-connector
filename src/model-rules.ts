@@ -70,6 +70,20 @@ export function newestOpusModel(models: readonly ListedClaudeModel[]): string | 
 }
 
 /**
+ * Whether the setup page offers a listed model as the default one: a Claude model that
+ * is no preview and not on its way out. The page of the list says of a deprecated model
+ * that it is "closed to new adopters".
+ *
+ * https://platform.claude.com/docs/en/api/models/list, read on 2026-12-25.
+ */
+export function isSelectableModel({ id, lifecycle = "active" }: ListedClaudeModel): boolean {
+  return id.startsWith("claude-") && !id.includes("preview") && lifecycle === "active";
+}
+
+/** The value the setup page's select sends for "no model chosen". */
+export const LATEST_MODEL_OPTION = "latest";
+
+/**
  * Whether `model` thinks when a request says nothing about thinking, as every
  * request of this connector does. That holds for every model from version 5 on. An
  * id this rule cannot place counts as one that does not.

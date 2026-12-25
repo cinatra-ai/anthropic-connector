@@ -39,7 +39,7 @@ import {
   resolvedAttachmentsPerMessage,
 } from "./adapter-floor";
 import { writeAnthropicLogFile } from "../telemetry";
-import { withoutKey } from "../without-key";
+import { guardExits, withoutKey } from "../without-key";
 import { listModels } from "../latest-model";
 import { DECLARED_DEFAULT_CLAUDE_MODEL, effortFor, outputLimitFor } from "../model-rules";
 // Batch-v2 (cinatra#2396): the pure Message-Batches ⟷ neutral-contract mappers.
@@ -563,16 +563,13 @@ function extractAnthropicUsage(response: unknown): LlmUsageData | undefined {
 export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig): LlmProviderAdapter {
   const client = createClient(config);
   const model = config.defaultModel || DECLARED_DEFAULT_CLAUDE_MODEL;
-  const refuse = (error: unknown) => {
-    throw withoutKey(error, config.apiKey);
-  };
   // Default to native MCP: auth-token forwarding and loop correctness are
   // reliable on this path. Admins who explicitly
   // saved "function-tools" in the Claude connector administration will still use it.
   const mcpMode = config.mcpMode ?? "native";
   const promptCachingEnabled = config.promptCachingEnabled ?? false;
 
-  return {
+  const adapter: LlmProviderAdapter = {
     provider: "anthropic",
     defaultModel: model,
 
@@ -780,7 +777,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
           let nativeResponse: Message;
           try {
-            nativeResponse = await wholeMessage(client.beta.messages, nativeRequestBody, input.signal).catch(refuse);
+            nativeResponse = await wholeMessage(client.beta.messages, nativeRequestBody, input.signal);
           } catch (apiError) {
             // When container skills are present the ONLY valid delivery is this
             // native beta path. The standard function-tools fallback has no
@@ -805,7 +802,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             }
             // Native MCP failed (e.g. beta not enabled on the account). Fall back to
             // function-tools mode so the caller still gets a response and usage is emitted.
-            console.warn("[anthropic] native MCP beta.messages.create failed, falling back to function-tools:", apiError instanceof Error ? apiError.message : String(apiError));
+            console.warn("[anthropic] native MCP beta.messages.create failed, falling back to function-tools:", withoutKey(apiError instanceof Error ? apiError.message : String(apiError), config.apiKey));
             nativeMcpFailed = true;
             break;
           }
@@ -949,7 +946,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             needsFilesBeta ? client.beta.messages : client.messages,
             sent,
             input.signal,
-          ).catch(refuse);
+          );
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response });
 
@@ -1228,6 +1225,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           inputJson: string;
         }> = [];
         let currentToolIndex = -1;
+        let finalMessage: Awaited<ReturnType<typeof stream.finalMessage>>;
 
         try {
           for await (const event of stream as AsyncIterable<RawMessageStreamEvent>) {
@@ -1262,12 +1260,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                 break;
             }
           }
+          finalMessage = await stream.finalMessage();
         } catch (error) {
-          input.onError(error instanceof Error ? withoutKey(error, config.apiKey) : new Error("Anthropic stream failed"));
+          input.onError(error instanceof Error ? error : new Error("Anthropic stream failed"));
           break;
         }
-
-        const finalMessage = await stream.finalMessage();
 
         await writeAnthropicLogFile({
           label: `${logLabel}-step-${step + 1}`,
@@ -1462,7 +1459,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
       await writeAnthropicLogFile({ label: logLabel, kind: "request", body: requestBody });
 
-      const response = await wholeMessage(client.beta.messages, requestBody).catch(refuse);
+      const response = await wholeMessage(client.beta.messages, requestBody);
 
       await writeAnthropicLogFile({ label: logLabel, kind: "response", body: response });
 
@@ -1483,8 +1480,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         .upload({
           file,
           betas: [FILES_API_BETA],
-        })
-        .catch(refuse);
+        });
       return { id: uploaded.id, provider: "anthropic" };
     },
     // -----------------------------------------------------------------------
@@ -1552,7 +1548,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           kind: "request",
           body: { request_count: requests.length },
         });
-        const batch = await client.messages.batches.create({ requests }).catch(refuse);
+        const batch = await client.messages.batches.create({ requests });
         return {
           batchId: batch.id,
           status: toNeutralBatchStatus(batch.processing_status),
@@ -1560,7 +1556,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       },
 
       async retrieve(batchId: string): Promise<LlmBatchV2State> {
-        return toNeutralBatchState(await client.messages.batches.retrieve(batchId).catch(refuse));
+        return toNeutralBatchState(await client.messages.batches.retrieve(batchId));
       },
 
       async download(batchId: string): Promise<LlmBatchV2Outcome[]> {
@@ -1569,7 +1565,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         // early deserves the recognisable "not ready" sentinel rather than the
         // SDK's own 404 — or, worse, an empty array indistinguishable from "the
         // batch ended and produced nothing".
-        const batch = await client.messages.batches.retrieve(batchId).catch(refuse);
+        const batch = await client.messages.batches.retrieve(batchId);
         const status = toNeutralBatchStatus(batch.processing_status);
         if (status !== "ended") {
           throw new BatchResultsNotReadyError("anthropic", batchId, status);
@@ -1577,15 +1573,17 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         const outcomes: LlmBatchV2Outcome[] = [];
         // The results stream is a JSONL decoder — async-iterated, never buffered
         // as one string, so a large batch does not have to fit in memory twice.
-        for await (const row of await client.messages.batches.results(batchId).catch(refuse)) {
+        for await (const row of await client.messages.batches.results(batchId)) {
           outcomes.push(toNeutralOutcome(row));
         }
         return outcomes;
       },
 
       async cancel(batchId: string): Promise<LlmBatchV2State> {
-        return toNeutralBatchState(await client.messages.batches.cancel(batchId).catch(refuse));
+        return toNeutralBatchState(await client.messages.batches.cancel(batchId));
       },
     },
   };
+  // The one place through which an error of the provider reaches a caller.
+  return guardExits(adapter, config.apiKey);
 }
