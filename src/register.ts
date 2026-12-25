@@ -372,8 +372,8 @@ export function register(ctx: ExtensionHostContext): void {
 
   /** The key the calls use. A failure to read it is told in our own words: the text of
    *  the service that keeps the key can quote it. */
-  const savedKey = async () => {
-    const connection = await getConfiguredAnthropicConnection().catch(() => {
+  const savedKey = async (opts?: { forceRefresh: boolean }) => {
+    const connection = await getConfiguredAnthropicConnection(opts).catch(() => {
       throw new Error("The saved Anthropic key could not be read.");
     });
     return connection?.apiKey;
@@ -436,12 +436,12 @@ export function register(ctx: ExtensionHostContext): void {
           banner: "error",
           message: `The default model was not changed: ${why}`,
         });
-        const key = await savedKey();
+        const key = await savedKey({ forceRefresh: true });
         const listed = key ? await listModels(key).catch((error: ModelListError) => error.message) : [];
         if (typeof listed === "string") return refused(listed);
         if (!listed.some(({ id }) => id === model)) return refused("this API key does not list that model.");
         // Another person can replace the key while its list is read.
-        if ((await savedKey()) !== key) {
+        if ((await savedKey({ forceRefresh: true })) !== key) {
           return refused("the API key was replaced meanwhile. Choose a model again.");
         }
         saveDefaultClaudeModel(model);

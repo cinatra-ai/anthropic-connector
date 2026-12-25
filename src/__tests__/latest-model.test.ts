@@ -35,6 +35,8 @@ type Settings = { defaultModel?: string; mcpMode?: string };
 let apiKey: string | undefined;
 /** The key in the connection service, or the error of asking for it. */
 let serviceKey: string | Error | undefined;
+/** The key that service keeps in its cache. */
+let cachedServiceKey: string | undefined;
 /** How the connection service takes a new key. */
 let importing: (key: string) => Promise<void>;
 let settings: Settings;
@@ -135,9 +137,11 @@ async function startProcess() {
     "nango-system": {
       isNangoConfigured: () => true,
       getPrimarySavedNangoConnection: () => (serviceKey ? { providerConfigKey: "p", connectionId: "c" } : null),
-      getNangoCredentials: async () => {
+      // Answers from its cache unless the caller asks for a fresh read, as the real one does.
+      getNangoCredentials: async (_provider: string, _connection: string, opts?: { forceRefresh?: boolean }) => {
         if (serviceKey instanceof Error) throw serviceKey;
-        return { apiKey: serviceKey };
+        if (opts?.forceRefresh || cachedServiceKey === undefined) cachedServiceKey = serviceKey;
+        return { apiKey: cachedServiceKey };
       },
       providerConfigKeys: { claude: "p" },
       connectionIds: { claude: "c" },
@@ -173,6 +177,7 @@ beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   apiKey = "made-up-key";
   serviceKey = undefined;
+  cachedServiceKey = undefined;
   importing = async (key) => {
     serviceKey = key;
   };
@@ -466,6 +471,13 @@ describe("a chosen model", () => {
     expect(await uiAction("saveConnection", { apiKey: "other-made-up-key" })).toEqual({ banner: "saved" });
     expect(settings.defaultModel).toBe("claude-opus-4-1");
     expect(listReads).toEqual([]);
+  });
+
+  it("is checked with the key another person has just saved, not with a cached one", async () => {
+    cachedServiceKey = "earlier-made-up-key";
+    serviceKey = "service-made-up-key";
+    expect(await uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" })).toEqual({ banner: "saved" });
+    expect(listReads).toEqual(["service-made-up-key"]);
   });
 
   it("is checked with the key the calls use, and not made when that key is replaced meanwhile", async () => {

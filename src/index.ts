@@ -149,7 +149,9 @@ export function saveAnthropicPromptCachingEnabled(enabled: boolean) {
   writeSettings({ ...current, promptCachingEnabled: enabled });
 }
 
-export async function getConfiguredAnthropicConnection(): Promise<{
+/** The connection the calls use. `forceRefresh` reads the key past the cache of the
+ *  service that keeps it, so a key another person has just saved counts. */
+export async function getConfiguredAnthropicConnection(opts?: { forceRefresh?: boolean }): Promise<{
   apiKey: string;
   defaultModel?: string;
   mcpMode?: "native" | "function-tools";
@@ -173,6 +175,7 @@ export async function getConfiguredAnthropicConnection(): Promise<{
       const credentials = await deps.nango.getCredentials(
         savedConnection.providerConfigKey,
         savedConnection.connectionId,
+        opts,
       );
       const apiKey = extractApiKey(credentials);
       if (apiKey) {
