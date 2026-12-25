@@ -32,12 +32,14 @@
  * verbatim posture as the non-batch `generateWithFileInput` path — and never
  * re-sanitizes. No sanitizer policy lives in this connector.
  */
+import { createHash } from "node:crypto";
 import type { MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
 import type {
   MessageBatch,
   MessageBatchIndividualResponse,
   BatchCreateParams,
 } from "@anthropic-ai/sdk/resources/messages/batches";
+import { allText, jsonText } from "./answer-text";
 import { DEFAULT_ANSWER_TOKENS, effortFor, outputLimitFor, takesTemperature } from "../model-rules";
 import type {
   LlmBatchV2Counts,
@@ -52,6 +54,54 @@ import type {
 
 /** The answer's limit when a descriptor names none: the one of a non-batch call. */
 export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
+
+// ---------------------------------------------------------------------------
+// The id of a request
+// ---------------------------------------------------------------------------
+
+/**
+ * A result row gives back nothing of its request but the id, and the answer to a
+ * request with an output schema is read in another way (cinatra-ai/cinatra#7055). So
+ * the id sent for such a request is `cj1-`, the checksum of the caller's id, a hyphen
+ * and that id. A row takes apart an id of this form whose checksum fits the rest, and
+ * gives every other id back as it is.
+ */
+const MARKED_ID = /^cj1-([0-9a-f]{8})-(.+)$/s;
+
+/** The provider takes an id of at most 64 characters:
+ *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
+const MAX_ID_LENGTH = 64;
+
+/** The first eight hexadecimal digits of the SHA-256 of an id. */
+const checksum = (id: string): string => createHash("sha256").update(id).digest("hex").slice(0, 8);
+
+function readId(id: string): { customId: string; hasSchema: boolean } {
+  const [, sum, customId] = MARKED_ID.exec(id) ?? [];
+  return customId !== undefined && sum === checksum(customId)
+    ? { customId, hasSchema: true }
+    : { customId: id, hasSchema: false };
+}
+
+function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
+  // The provider refuses an empty id; behind the mark it would no longer see that it is one.
+  if (!customId) throw new Error("A batch request needs an id that is not empty.");
+  if (outputSchema === undefined) {
+    if (readId(customId).hasSchema) {
+      throw new Error(
+        `The batch request id "${customId}" has the form this connector keeps for requests with an output schema.`,
+      );
+    }
+    return customId;
+  }
+  const marked = `cj1-${checksum(customId)}-${customId}`;
+  if (marked.length > MAX_ID_LENGTH) {
+    const longest = MAX_ID_LENGTH - (marked.length - customId.length);
+    throw new Error(
+      `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ${longest} characters.`,
+    );
+  }
+  return marked;
+}
 
 // ---------------------------------------------------------------------------
 // Request side
@@ -96,7 +146,7 @@ export function toAnthropicBatchRequest(
     };
   }
   return {
-    custom_id: request.customId,
+    custom_id: sentId(request),
     params: params as unknown as MessageCreateParamsNonStreaming,
   };
 }
@@ -221,15 +271,6 @@ function toNeutralError(error: { type?: string; message?: string } | undefined):
   };
 }
 
-function extractText(content: Array<{ type?: string; text?: string }> | undefined): string | null {
-  if (!Array.isArray(content)) return null;
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
-  }
-  return parts.length > 0 ? parts.join("") : null;
-}
-
 function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageData | undefined {
   const usage = message.usage as
     | {
@@ -258,7 +299,7 @@ function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageDat
  * status, which is precisely why the neutral contract models them per request.
  */
 export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV2Outcome {
-  const customId = row.custom_id;
+  const { customId, hasSchema } = readId(row.custom_id);
   const result = row.result;
   switch (result.type) {
     case "succeeded": {
@@ -273,7 +314,13 @@ export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV
         customId,
         status: "succeeded",
         // The row itself says that an answer does not fit the output schema of its request.
-        text: message.stop_reason === "schema_enforcement_failed" ? null : extractText(message.content),
+        // Else: with a schema the last text block, without one all of them.
+        text:
+          message.stop_reason === "schema_enforcement_failed"
+            ? null
+            : hasSchema
+              ? jsonText(message)
+              : allText(message),
         model: typeof message.model === "string" ? message.model : null,
         ...(usage === undefined ? {} : { usage }),
         stopReason: message.stop_reason ?? null,
