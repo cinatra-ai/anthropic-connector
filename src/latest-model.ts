@@ -78,7 +78,11 @@ async function readOnce(latest: Latest, apiKey: string): Promise<ListedClaudeMod
       refused ? `HTTP ${status}` : error instanceof Error ? error.name : "unknown error",
     );
     throw refused
-      ? new ModelListError(`Anthropic refused to list its models (HTTP ${status}). Check the API key.`, status)
+      ? new ModelListError(
+          `Anthropic refused to list its models (HTTP ${status}). ` +
+            (status === 401 || status === 403 ? "Check the API key." : "Try again later."),
+          status,
+        )
       : new ModelListError("Anthropic's model list could not be read. Try again later.");
   } finally {
     latest.readAt = performance.now();

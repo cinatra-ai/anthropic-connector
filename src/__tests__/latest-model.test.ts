@@ -42,7 +42,7 @@ let listGate: Promise<void>;
 let listReads: Array<string | null>;
 let requests: Array<Record<string, unknown>>;
 /** How the provider answers a message call. */
-let answer: (body: Record<string, unknown>) => Response;
+let answer: (body: Record<string, unknown>, path: string) => Response;
 let createAdapter: () => Promise<LlmProviderAdapter | null>;
 let surface: { getDefaultModel(): string; models: readonly string[] };
 let uiAction: (id: string, input?: unknown) => Promise<unknown>;
@@ -181,7 +181,7 @@ beforeEach(async () => {
     // Refuses a key that cannot be sent, as the real one does.
     new Headers(init?.headers);
     requests.push(JSON.parse(String(init?.body ?? "{}")));
-    return answer(requests[requests.length - 1]);
+    return answer(requests[requests.length - 1], new URL(String(input)).pathname);
   });
   await startProcess();
 });
@@ -340,11 +340,21 @@ describe("the default model of a connection without a chosen model", () => {
     await expect(listModels("made-up-key")).rejects.toMatchObject({
       name: "ModelListError",
       status: 503,
-      message: "Anthropic refused to list its models (HTTP 503). Check the API key.",
+      message: "Anthropic refused to list its models (HTTP 503). Try again later.",
     });
     await defaultModel();
     expect(listReads).toHaveLength(1);
     expect(console.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [401, "Check the API key."],
+    [403, "Check the API key."],
+    [429, "Try again later."],
+  ])("an error of the list with status %s says: %s", async (status, advice) => {
+    const { listModels } = await import("../latest-model");
+    listed = () => json({ error: { message: "no" } }, status);
+    await expect(listModels("made-up-key")).rejects.toThrow(`(HTTP ${status}). ${advice}`);
   });
 
   it.each([
@@ -598,6 +608,112 @@ describe("an answer that did not end by itself", () => {
 
 describe("an answer in a JSON format", () => {
   const outputSchema = { type: "object" };
+  const look = { name: "look", description: "d", parameters: { type: "object" }, execute: async () => ({}) };
+  const native: Array<[string, unknown]> = [
+    ["tool servers", { type: "mcp", serverLabel: "m", serverUrl: "https://mcp.example.com" }],
+    ["provider-side skills", { type: "container_skills", skills: [{ skillId: "skill_1", version: "1", catalogSkillId: "c/s" }] }],
+  ];
+
+  describe.each(native)("of a plain call with %s", (kind, tool) => {
+    const ask = async (over: Record<string, unknown> = {}) =>
+      (await createAdapter())!.generate({ system: "s", prompt: "u", tools: [tool, look] as never, maxSteps: 2, ...over });
+
+    it("is asked for together with the tools, and is the last text block", async () => {
+      answer = answerWith(message([text("I look first."), text('{"a":1}')]));
+      expect(await ask({ outputSchema })).toMatchObject({ text: '{"a":1}', status: "completed" });
+      expect(requests).toHaveLength(1);
+      expect(requests[0].output_config).toEqual({ effort: "medium", format: { type: "json_schema", schema: outputSchema } });
+      expect(requests[0].tools).toContainEqual(expect.objectContaining({ name: "look" }));
+      expect(requests[0]).toHaveProperty(kind === "tool servers" ? "mcp_servers.0" : "container.skills.0");
+    });
+
+    it("is never the text of an earlier step", async () => {
+      answer = (body) =>
+        answerWith(requests.length === 1 ? message([text("I look first."), toolUse], "tool_use") : message([], "refusal"))(body);
+      expect(await ask({ outputSchema })).toMatchObject({ text: null, status: "incomplete", incompleteReason: "refusal" });
+      expect(requests.map((body) => (body.output_config as { format?: unknown }).format)).toEqual(
+        Array(2).fill({ type: "json_schema", schema: outputSchema }),
+      );
+    });
+
+    it("has no text when it does not fit the schema", async () => {
+      answer = answerWith(message([text("{}")], "schema_enforcement_failed"));
+      expect(await ask({ outputSchema })).toMatchObject({
+        text: null,
+        status: "incomplete",
+        incompleteReason: "schema_enforcement_failed",
+      });
+    });
+
+    it("is not asked for without a schema, and all blocks are one text", async () => {
+      answer = answerWith(message([text("one "), text("two")]));
+      expect((await ask()).text).toBe("one two");
+      expect(requests[0].output_config).toEqual({ effort: "medium" });
+    });
+  });
+
+  it("of batch work is the last text block of a row whose request had a schema, also after a restart", async () => {
+    const blocks = [text('{"a":'), text('{"a":1}')];
+    const asked = [
+      { customId: "with", outputSchema },
+      { customId: "unfit", outputSchema },
+      { customId: "without" },
+      // Ids that end like a marked one stay apart from the marked ones.
+      { customId: "with_json" },
+      { customId: "with_text" },
+      { customId: "with_text".repeat(6), outputSchema },
+    ];
+    const batch = {
+      id: "b",
+      type: "message_batch",
+      processing_status: "ended",
+      request_counts: {},
+      results_url: "https://api.anthropic.com/v1/messages/batches/b/results",
+    };
+    let sent: string[] = [];
+    answer = (body, path) => {
+      if (!path.endsWith("/results")) return json(batch);
+      const rows = sent.map((custom_id) => ({
+        custom_id,
+        result: {
+          type: "succeeded",
+          message: message(blocks, custom_id.startsWith("unfit") ? "schema_enforcement_failed" : "end_turn"),
+        },
+      }));
+      return new Response(rows.map((row) => JSON.stringify(row)).join("\n"));
+    };
+    await (await createAdapter())!.batchV2!.submit({
+      requests: asked.map((request) => ({ ...request, messages: [{ role: "user", content: "u" }] })),
+    });
+    sent = (requests[0].requests as Array<{ custom_id: string }>).map(({ custom_id }) => custom_id);
+    expect(new Set(sent).size).toBe(asked.length);
+    expect(sent.every((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))).toBe(true);
+    // An id without need for a mark stays as it is, as in a batch from before the mark.
+    expect(sent[2]).toBe("without");
+    await startProcess();
+    const rows = await (await createAdapter())!.batchV2!.download("b");
+    expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual([
+      ["with", '{"a":1}'],
+      ["unfit", null],
+      ["without", '{"a":{"a":1}'],
+      ["with_json", '{"a":{"a":1}'],
+      ["with_text", '{"a":{"a":1}'],
+      ["with_text".repeat(6), '{"a":1}'],
+    ]);
+  });
+
+  it("of batch work needs an id with room for the mark, and says so before anything is sent", async () => {
+    const submit = async (length: number, over: Record<string, unknown>) =>
+      (await createAdapter())!.batchV2!.submit({
+        requests: [{ customId: "i".repeat(length), messages: [{ role: "user", content: "u" }], ...over }],
+      });
+    answer = () => json({ id: "b", processing_status: "in_progress" });
+    await expect(submit(60, { outputSchema })).rejects.toThrow("at most 59 characters");
+    expect(requests).toEqual([]);
+    await submit(59, { outputSchema });
+    await submit(64, {});
+    expect(requests).toHaveLength(2);
+  });
 
   it("is the last text block", async () => {
     answer = answerWith(message([text('{"a":'), text('{"a":1}')]));

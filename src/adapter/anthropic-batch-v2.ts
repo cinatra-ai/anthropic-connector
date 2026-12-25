@@ -38,6 +38,7 @@ import type {
   MessageBatchIndividualResponse,
   BatchCreateParams,
 } from "@anthropic-ai/sdk/resources/messages/batches";
+import { allText, jsonText } from "./answer-text";
 import { DEFAULT_ANSWER_TOKENS, effortFor, outputLimitFor, takesTemperature } from "../model-rules";
 import type {
   LlmBatchV2Counts,
@@ -52,6 +53,44 @@ import type {
 
 /** The answer's limit when a descriptor names none: the one of a non-batch call. */
 export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
+
+// ---------------------------------------------------------------------------
+// The id of a request
+// ---------------------------------------------------------------------------
+
+/**
+ * How an answer is read depends on whether its request had an output schema, and a
+ * result row gives back nothing of the request but its id. So the id sent to the
+ * provider says it (cinatra-ai/cinatra#7055): a request with a schema ends in
+ * `WITH_SCHEMA`. One without keeps its id, unless that id ends like a marked one;
+ * then it gets `WITHOUT_SCHEMA`. A row takes the mark off again, so the host sees
+ * its own id. A row of a batch from before this rule has no mark and is read as
+ * before.
+ */
+const WITH_SCHEMA = "_json";
+const WITHOUT_SCHEMA = "_text";
+
+/** "custom_id ... Must be 1 to 64 characters",
+ *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
+const MAX_ID_LENGTH = 64;
+
+function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
+  const endsLikeMarked = customId.endsWith(WITH_SCHEMA) || customId.endsWith(WITHOUT_SCHEMA);
+  const mark = outputSchema !== undefined ? WITH_SCHEMA : endsLikeMarked ? WITHOUT_SCHEMA : "";
+  if (mark && customId.length + mark.length > MAX_ID_LENGTH) {
+    throw new Error(
+      `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ` +
+        `${MAX_ID_LENGTH - mark.length} characters.`,
+    );
+  }
+  return customId + mark;
+}
+
+function readId(id: string): { customId: string; hasSchema: boolean } {
+  const hasSchema = id.endsWith(WITH_SCHEMA);
+  const marked = hasSchema || id.endsWith(WITHOUT_SCHEMA);
+  return { customId: marked ? id.slice(0, -WITH_SCHEMA.length) : id, hasSchema };
+}
 
 // ---------------------------------------------------------------------------
 // Request side
@@ -96,7 +135,7 @@ export function toAnthropicBatchRequest(
     };
   }
   return {
-    custom_id: request.customId,
+    custom_id: sentId(request),
     params: params as unknown as MessageCreateParamsNonStreaming,
   };
 }
@@ -221,15 +260,6 @@ function toNeutralError(error: { type?: string; message?: string } | undefined):
   };
 }
 
-function extractText(content: Array<{ type?: string; text?: string }> | undefined): string | null {
-  if (!Array.isArray(content)) return null;
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
-  }
-  return parts.length > 0 ? parts.join("") : null;
-}
-
 function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageData | undefined {
   const usage = message.usage as
     | {
@@ -258,7 +288,7 @@ function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageDat
  * status, which is precisely why the neutral contract models them per request.
  */
 export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV2Outcome {
-  const customId = row.custom_id;
+  const { customId, hasSchema } = readId(row.custom_id);
   const result = row.result;
   switch (result.type) {
     case "succeeded": {
@@ -272,7 +302,7 @@ export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV
       return {
         customId,
         status: "succeeded",
-        text: extractText(message.content),
+        text: hasSchema ? jsonText(message) : allText(message),
         model: typeof message.model === "string" ? message.model : null,
         ...(usage === undefined ? {} : { usage }),
         stopReason: message.stop_reason ?? null,

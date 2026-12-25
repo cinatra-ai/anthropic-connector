@@ -4,7 +4,6 @@ import type {
   MessageParam,
   ContentBlockParam,
   ToolUseBlock,
-  TextBlock,
   TextBlockParam,
   RawMessageStreamEvent,
   Tool,
@@ -67,6 +66,7 @@ import {
 // Anthropic translation is a plain function tool with input_schema, classified
 // as its own union member so MCP-mode tool stripping never removes it.
 import { SANDBOX_EXECUTE_TOOL_NAME } from "./adapter-floor";
+import { allText, jsonText } from "./answer-text";
 
 export type AnthropicConnectionConfig = {
   apiKey: string;
@@ -502,18 +502,6 @@ function ending(message: unknown): { status: string; incompleteReason: string | 
     : { status: "completed", incompleteReason: null };
 }
 
-/**
- * The text of an answer in a JSON format: the last text block, because an earlier
- * one can hold unfinished JSON; none when the provider says that the answer does
- * not fit the schema.
- *
- * https://platform.claude.com/docs/en/models/opus-5-6/migration-guide, read on 2026-12-25.
- */
-function jsonText(message: { stop_reason?: string | null; content: Array<{ type: string; text?: string }> }): string | null {
-  if (message.stop_reason === "schema_enforcement_failed") return null;
-  return message.content.filter((block) => block.type === "text").at(-1)?.text || null;
-}
-
 function extractTextFromMessage(message: { content: Array<{ type: string; text?: string }> }): string | null {
   for (const block of message.content) {
     if (block.type === "text" && block.text) {
@@ -755,7 +743,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             model: resolvedModel,
             system: buildSystemParam(input.system, promptCachingEnabled),
             messages,
-            ...modelSettings(resolvedModel, { ...input, outputSchema: undefined }),
+            ...modelSettings(resolvedModel, input),
             tools: nativeTools,
             mcp_servers: mcpServersArray,
             ...containerParam,
@@ -803,13 +791,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: nativeResponse });
 
-          const textBlocks = nativeResponse.content.filter((b): b is TextBlock => b.type === "text");
           // Native MCP mode: Anthropic executes mcp_tool_use blocks server-side — host only processes standard tool_use blocks.
           const toolUseBlocks = nativeResponse.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
-          if (textBlocks.length > 0) {
-            finalText = textBlocks.map((b) => b.text).join("");
-          }
+          // In a JSON format never the text of an earlier step: it is not the answer.
+          finalText = input.outputSchema ? jsonText(nativeResponse) : (allText(nativeResponse) ?? finalText);
 
           // Detect server-side MCP tool execution — these blocks need no host action.
           const mcpToolUseBlocks = (nativeResponse.content as Array<{ type: string }>).filter(
@@ -944,17 +930,11 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
 
           await writeAnthropicLogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response });
 
-          // Extract text and tool use blocks
-          const textBlocks = response.content.filter((b): b is TextBlock => b.type === "text");
           // Only process standard tool_use blocks — mcp_tool_use blocks (native mode) are handled server-side by Anthropic.
           const toolUseBlocks = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
-          if (input.outputSchema) {
-            // Never the text of an earlier step: it is not the answer in the format.
-            finalText = jsonText(response);
-          } else if (textBlocks.length > 0) {
-            finalText = textBlocks.map((b) => b.text).join("");
-          }
+          // In a JSON format never the text of an earlier step: it is not the answer.
+          finalText = input.outputSchema ? jsonText(response) : (allText(response) ?? finalText);
 
           if (response.stop_reason === "pause_turn") {
             // Anthropic paused a long-running turn (e.g. mid-web-search step).
