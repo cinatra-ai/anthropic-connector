@@ -1,13 +1,13 @@
 // The connector brings the plain output schema of its caller into the form the
 // provider takes (cinatra-ai/cinatra#5112). Every case goes through the batch request
-// the provider receives; `latest-model.test.ts` covers the other calls.
+// the connector builds; `latest-model.test.ts` covers the other calls.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toAnthropicBatchRequest } from "../adapter/anthropic-batch-v2";
 
 type Schema = Record<string, unknown>;
 
-/** The schema the provider receives for this one. */
+/** The schema in the request the connector builds for this one. */
 function sent(outputSchema: unknown): unknown {
   const { params } = toAnthropicBatchRequest(
     { customId: "row", messages: [{ role: "user", content: "u" }], outputSchema: outputSchema as Schema },
@@ -147,6 +147,15 @@ describe("the form the provider takes", () => {
     },
   );
 
+  it.each(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"])(
+    "keeps every name in %s, also one that JavaScript treats specially",
+    (keyword) => {
+      const named = (limitedOne: Schema) =>
+        `{"${keyword}":{"__proto__":{"type":"string"},"constructor":true,"v":${JSON.stringify(limitedOne)}}}`;
+      expect(JSON.stringify(sent(JSON.parse(named(limited))))).toBe(named(said));
+    },
+  );
+
   it("leaves values alone that only look like a schema", () => {
     const schema = object({
       v: { enum: [{ minimum: 3 }], const: { maximum: 4 }, default: { minimum: 5 }, examples: [{ uniqueItems: true }] },
@@ -162,13 +171,54 @@ describe("the form the provider takes", () => {
     expect(shared).toEqual(RANGE);
   });
 
+  /** The schema inside this many schemas. */
+  const nested = (schema: Schema, levels: number): Schema => {
+    let outer = schema;
+    for (let i = 0; i < levels; i += 1) outer = { not: outer };
+    return outer;
+  };
+
+  // The visitor stops at a depth of 64. The deep place comes first, the shallow one after it.
+  it.each([61, 62, 63, 64, 65])("changes a shared schema whole after it was cut off under %i others", (levels) => {
+    const shared = { not: { properties: { v: limited } } };
+    const { allOf } = sent({ allOf: [nested(shared, levels), shared] }) as { allOf: Schema[] };
+    expect(allOf[1]).toEqual({ not: { properties: { v: said } } });
+  });
+
+  it("changes a schema whole after it was cut off in a circle", () => {
+    const outer: Schema = { minimum: 1 };
+    const inner: Schema = { not: outer };
+    outer.not = inner;
+    const { allOf } = sent({ allOf: [outer, inner] }) as { allOf: Schema[] };
+    expect(allOf[1].not).toMatchObject({ description: told("minimum 1 (inclusive)") });
+  });
+
+  it("visits a deep schema with shared parts only a few times", () => {
+    let visits = 0;
+    let schema: Schema = { minimum: 1 };
+    for (let i = 0; i < 80; i += 1) {
+      const inner = schema;
+      schema = {
+        get not() {
+          visits += 1;
+          if (visits > 100_000) throw new Error("too many visits");
+          return inner;
+        },
+        if: inner,
+      };
+    }
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    sent(schema);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("is the same when the schema already has it", () => {
     const once = sent(object({ confidence: RANGE }));
     expect(once).toEqual(object({ confidence: RANGE_SENT }));
     expect(sent(once)).toBe(once);
   });
 
-  it("sends a schema it cannot read as it is, and says so", () => {
+  it("hands on a schema it cannot read as it is, and says so", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const schema = {
       get properties(): never {

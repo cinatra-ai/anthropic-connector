@@ -76,13 +76,17 @@ const SINGLE_SCHEMA_KEYWORDS = [
 /** Keywords whose value is an array of subschemas. */
 const SCHEMA_ARRAY_KEYWORDS = ["allOf", "anyOf", "oneOf", "prefixItems"] as const;
 
-/** Keywords whose value is a `{ name: subschema }` map. */
+/**
+ * Keywords whose value is a `{ name: subschema }` map. In the older `dependencies` a value
+ * may also be a list of names, which passes through.
+ */
 const SCHEMA_MAP_KEYWORDS = [
   "properties",
   "patternProperties",
   "$defs",
   "definitions",
   "dependentSchemas",
+  "dependencies",
 ] as const;
 
 /**
@@ -160,8 +164,15 @@ type Traversal = {
    * the second sighting as a cycle would leave it unchanged — the provider
    * would still 400. Memoizing (rather than skipping) changes every
    * occurrence and keeps the shared identity in the output.
+   *
+   * `cutAt` is set when the visit stopped somewhere below the node: the depth at
+   * which the node was visited. Such a result is incomplete, so it never serves a
+   * shallower place. It serves an equal or deeper one, where a new visit would reach
+   * no further; without that, shared parts would double the visits at each level.
    */
-  memo: WeakMap<object, unknown>;
+  memo: WeakMap<object, { result: unknown; cutAt: number | null }>;
+  /** How often the visit stopped early so far: at the depth ceiling or at a cycle. */
+  cuts: number;
 };
 
 /**
@@ -171,13 +182,18 @@ type Traversal = {
 function acceptedNode(node: unknown, depth: number, state: Traversal): unknown {
   // Boolean schemas (`true` / `false`) and every non-schema leaf pass through.
   if (!isPlainObject(node)) return node;
-  // A fully-processed node is reused verbatim (shared-subschema support).
-  if (state.memo.has(node)) return state.memo.get(node);
-  // Depth cutoff is deliberately NOT memoized: the truncated pass-through must
-  // never be reused for the same node reached at a shallower depth.
-  if (depth > MAX_DEPTH) return node;
-  if (state.active.has(node)) return node;
+  const known = state.memo.get(node);
+  if (known && (known.cutAt === null || depth >= known.cutAt)) {
+    // What holds an incomplete result is incomplete too.
+    if (known.cutAt !== null) state.cuts += 1;
+    return known.result;
+  }
+  if (depth > MAX_DEPTH || state.active.has(node)) {
+    state.cuts += 1;
+    return node;
+  }
   state.active.add(node);
+  const cutsBefore = state.cuts;
 
   const dropped: { keyword: string; value: unknown }[] = [];
   let next: Record<string, unknown> | null = null;
@@ -232,52 +248,31 @@ function acceptedNode(node: unknown, depth: number, state: Traversal): unknown {
   for (const keyword of SCHEMA_MAP_KEYWORDS) {
     const child = node[keyword];
     if (!isPlainObject(child)) continue;
-    let changed = false;
-    const acceptedMap: Record<string, unknown> = {};
-    for (const [name, value] of Object.entries(child)) {
-      const accepted = acceptedNode(value, depth + 1, state);
-      acceptedMap[name] = accepted;
-      if (accepted !== value) changed = true;
-    }
-    if (changed) replaceChild(keyword, acceptedMap);
-  }
-
-  // Legacy `dependencies`: each value is EITHER a subschema (object) or a
-  // required-property-name array. Only the schema form is traversed.
-  const dependencies = node.dependencies;
-  if (isPlainObject(dependencies)) {
-    let changed = false;
-    const acceptedDeps: Record<string, unknown> = {};
-    for (const [name, value] of Object.entries(dependencies)) {
-      if (isPlainObject(value)) {
-        const accepted = acceptedNode(value, depth + 1, state);
-        acceptedDeps[name] = accepted;
-        if (accepted !== value) changed = true;
-      } else {
-        acceptedDeps[name] = value;
-      }
-    }
-    if (changed) replaceChild("dependencies", acceptedDeps);
+    // `fromEntries` keeps a name such as `__proto__`, which an assignment would lose.
+    const accepted = Object.fromEntries(
+      Object.entries(child).map(([name, value]) => [name, acceptedNode(value, depth + 1, state)]),
+    );
+    if (Object.keys(child).some((name) => accepted[name] !== child[name])) replaceChild(keyword, accepted);
   }
 
   state.active.delete(node);
   const result = next === null ? node : next;
   if (next !== null) withRestatedConstraints(next, dropped);
-  state.memo.set(node, result);
+  state.memo.set(node, { result, cutAt: state.cuts === cutsBefore ? null : depth });
   return result;
 }
 
 /**
  * The schema to send for a caller's `outputSchema`: the same object when nothing has to
  * change, else a changed copy. Never throws: an agent author writes this schema, and one
- * that cannot be read goes out as it is, so the provider's own error says what is wrong.
+ * that cannot be read is handed on as it is, so the error of the call says what is wrong.
  */
 export function acceptedOutputSchema(outputSchema: Record<string, unknown>): Record<string, unknown> {
   try {
-    return acceptedNode(outputSchema, 0, { active: new WeakSet(), memo: new WeakMap() }) as Record<string, unknown>;
+    return acceptedNode(outputSchema, 0, { active: new WeakSet(), memo: new WeakMap(), cuts: 0 }) as Record<string, unknown>;
   } catch (err) {
     console.warn(
-      "[anthropic] the output schema could not be read and is sent unchanged:",
+      "[anthropic] the output schema could not be read and stays unchanged:",
       err instanceof Error ? err.message : err,
     );
     return outputSchema;
