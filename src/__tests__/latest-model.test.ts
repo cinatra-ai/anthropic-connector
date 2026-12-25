@@ -833,6 +833,12 @@ describe("an answer in a JSON format", () => {
     expect(requests).toHaveLength(2);
   });
 
+  it("of a file input without a format is all text blocks", async () => {
+    answer = answerWith(message([text("one "), { type: "thinking", thinking: "t", signature: "s" }, text("two")]));
+    const adapter = (await createAdapter())!;
+    expect((await adapter.generateWithFileInput!({ system: "s", prompt: "u", fileId: "f" })).text).toBe("one two");
+  });
+
   it("has no text when it does not fit the schema", async () => {
     answer = answerWith(message([text("{}")], "schema_enforcement_failed"));
     expect(await (await createAdapter())!.generate({ system: "s", prompt: "u", outputSchema })).toMatchObject({
@@ -846,18 +852,95 @@ describe("an answer in a JSON format", () => {
     const requestOf = (customId: string, over: Record<string, unknown> = {}) =>
       ({ customId, messages: [{ role: "user", content: "u" }], ...over }) as never;
 
-    it("is asked for under the very id of the caller, whatever its form", async () => {
+    const submit = async (requestsOf: unknown[]) =>
+      (await createAdapter())!.batchV2!.submit({ requests: requestsOf as never });
+
+    /** The rows of an ended batch, read by the real client. */
+    const download = async (rows: Array<{ custom_id: string; result: unknown }>) => {
+      answer = (_body, path) =>
+        path.endsWith("/results")
+          ? new Response(rows.map((row) => JSON.stringify(row)).join("\n"))
+          : json({
+              id: "b",
+              processing_status: "ended",
+              results_url: "https://api.anthropic.com/v1/messages/batches/b/results",
+            });
+      return (await createAdapter())!.batchV2!.download("b");
+    };
+
+    const succeeded = (content: unknown, stop = "end_turn") => ({
+      type: "succeeded",
+      message: { ...message([], stop), content },
+    });
+
+    const sentIds = () => (requests[0].requests as Array<{ custom_id: string }>).map(({ custom_id }) => custom_id);
+
+    it("marks the id of a request with a schema, and the row gives the id of the caller back", async () => {
       answer = () => json({ id: "b", processing_status: "in_progress" });
-      const ids = ["order", "json-order_1", "i".repeat(64)];
-      await (await createAdapter())!.batchV2!.submit({ requests: ids.map((id) => requestOf(id, { outputSchema })) });
-      expect(requests[0].requests).toEqual(
-        ids.map((custom_id) => ({
-          custom_id,
-          params: expect.objectContaining({ output_config: { effort: "medium", format: { type: "json_schema", schema: outputSchema } } }),
-        })),
-      );
-      // Such a request has no tools, so its answer is one text.
-      expect((requests[0].requests as Array<{ params: object }>)[0].params).not.toHaveProperty("tools");
+      const ids = ["order", "json-order_1", "cj1-order", "i".repeat(60)];
+      await submit([...ids.map((id) => requestOf(id, { outputSchema })), requestOf("i".repeat(64))]);
+      expect(sentIds()).toEqual([...ids.map((id) => `cj1-${id}`), "i".repeat(64)]);
+      expect(requests[0].requests).toContainEqual({
+        custom_id: "cj1-order",
+        params: expect.objectContaining({ output_config: { effort: "medium", format: { type: "json_schema", schema: outputSchema } } }),
+      });
+      const rows = await download(sentIds().map((custom_id) => ({ custom_id, result: succeeded([text("{}")]) })));
+      expect(rows.map((row) => row.customId)).toEqual([...ids, "i".repeat(64)]);
+    });
+
+    it.each([
+      ["with a schema and an id longer than 60 characters", requestOf("i".repeat(61), { outputSchema }), "at most 60 characters"],
+      ["without a schema and an id that begins with the mark", requestOf("cj1-order"), 'begins with "cj1-"'],
+    ])("is refused before anything is sent for a request %s", async (_case, refused, reason) => {
+      await expect(submit([requestOf("other"), refused])).rejects.toThrow(reason);
+      expect(requests).toEqual([]);
+    });
+
+    const thinking = { type: "thinking", thinking: "Which form?", signature: "s" };
+
+    it.each<[string, unknown[], string | null, string | null]>([
+      ["one text block", [text('{"a":1}')], '{"a":1}', '{"a":1}'],
+      ["several text blocks", [text('{"a":'), text('{"a":1}')], '{"a":1}', '{"a":{"a":1}'],
+      ["a tool block between them", [text("I look first."), toolUse, text('{"a":1}')], '{"a":1}', 'I look first.{"a":1}'],
+      ["a thinking block between them", [text('{"a":'), thinking, text('{"a":1}'), thinking], '{"a":1}', '{"a":{"a":1}'],
+      ["a last text block that holds none", [text("I look first."), { type: "text" }], null, "I look first."],
+      ["no text block", [thinking], null, null],
+    ])("reads a row with %s", async (_case, content, ofSchema, ofNone) => {
+      const rows = await download([
+        { custom_id: "cj1-json", result: succeeded(content) },
+        { custom_id: "plain", result: succeeded(content) },
+      ]);
+      expect(rows).toMatchObject([
+        { customId: "json", status: "succeeded", text: ofSchema },
+        { customId: "plain", status: "succeeded", text: ofNone },
+      ]);
+    });
+
+    it("gives no text for a row whose answer does not fit the schema, also without the mark", async () => {
+      const result = succeeded([text("{}")], "schema_enforcement_failed");
+      const rows = await download([
+        { custom_id: "cj1-unfit", result },
+        { custom_id: "sent-before", result },
+      ]);
+      expect(rows).toMatchObject([
+        { customId: "unfit", text: null, stopReason: "schema_enforcement_failed" },
+        { customId: "sent-before", text: null, stopReason: "schema_enforcement_failed" },
+      ]);
+    });
+
+    it("gives the id of the caller back for a row without an answer", async () => {
+      const rows = await download([
+        { custom_id: "cj1-bad", result: { type: "errored", error: { type: "error", error: { type: "api_error", message: "m" } } } },
+        { custom_id: "cj1-gone", result: { type: "canceled" } },
+        { custom_id: "cj1-late", result: { type: "expired" } },
+        { custom_id: "cj1-new", result: { type: "later" } },
+      ]);
+      expect(rows.map((row) => [row.customId, row.status])).toEqual([
+        ["bad", "errored"],
+        ["gone", "canceled"],
+        ["late", "expired"],
+        ["new", "errored"],
+      ]);
     });
 
     it("is refused before anything is sent when two requests have the same id", async () => {
@@ -868,39 +951,21 @@ describe("an answer in a JSON format", () => {
       expect(requests).toEqual([]);
     });
 
-    it("is read from the row alone, and a row with odd content does not end the download", async () => {
-      const contents: Array<[string, unknown, string?]> = [
-        ["json", [text('{"a":1}')]],
-        ["unfit", [text("{}")], "schema_enforcement_failed"],
-        ["text", [text("one "), text("two")]],
+    it("is not ended by a row with odd content", async () => {
+      const contents: Array<[string, unknown]> = [
         ["no-list", "odd"],
         ["nothing", null],
         ["null-block", [null, text("rest")]],
       ];
-      answer = (_body, path) =>
-        path.endsWith("/results")
-          ? new Response(
-              contents
-                .map(([custom_id, content, stop = "end_turn"]) =>
-                  JSON.stringify({ custom_id, result: { type: "succeeded", message: { ...message([], stop), content } } }),
-                )
-                .join("\n"),
-            )
-          : json({
-              id: "b",
-              processing_status: "ended",
-              results_url: "https://api.anthropic.com/v1/messages/batches/b/results",
-            });
-      const rows = await (await createAdapter())!.batchV2!.download("b");
-      expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual([
-        ["json", '{"a":1}'],
-        ["unfit", null],
-        ["text", "one two"],
-        ["no-list", null],
-        ["nothing", null],
-        ["null-block", "rest"],
-      ]);
-      expect(rows[1]).toMatchObject({ stopReason: "schema_enforcement_failed" });
+      const rows = await download(
+        contents.flatMap(([id, content]) => [
+          { custom_id: id, result: succeeded(content) },
+          { custom_id: `cj1-${id}`, result: succeeded(content) },
+        ]),
+      );
+      expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual(
+        [["no-list", null], ["nothing", null], ["null-block", "rest"]].flatMap((row) => [row, row]),
+      );
     });
   });
 });

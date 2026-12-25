@@ -38,6 +38,7 @@ import type {
   MessageBatchIndividualResponse,
   BatchCreateParams,
 } from "@anthropic-ai/sdk/resources/messages/batches";
+import { allText, jsonText } from "./answer-text";
 import { DEFAULT_ANSWER_TOKENS, effortFor, outputLimitFor, takesTemperature } from "../model-rules";
 import type {
   LlmBatchV2Counts,
@@ -52,6 +53,46 @@ import type {
 
 /** The answer's limit when a descriptor names none: the one of a non-batch call. */
 export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
+
+// ---------------------------------------------------------------------------
+// The id of a request
+// ---------------------------------------------------------------------------
+
+/**
+ * A result row gives back nothing of its request but the id, and the answer to a
+ * request with an output schema is read in another way (cinatra-ai/cinatra#7055). So
+ * the id sent for such a request has this mark in front, and the row takes it off
+ * again: the caller sees its own id. Every other id is sent and given back unchanged,
+ * also the ids of a batch that was sent before this rule. The mark is no hexadecimal,
+ * so the ids of the host, which are hexadecimal digits, never begin with it.
+ */
+const SCHEMA_MARK = "cj1-";
+
+/** The provider takes an id of at most 64 characters:
+ *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
+const MAX_ID_LENGTH = 64;
+
+function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
+  if (outputSchema === undefined) {
+    if (customId.startsWith(SCHEMA_MARK)) {
+      throw new Error(
+        `The batch request id "${customId}" begins with "${SCHEMA_MARK}", which this connector keeps for requests with an output schema.`,
+      );
+    }
+    return customId;
+  }
+  if (SCHEMA_MARK.length + customId.length > MAX_ID_LENGTH) {
+    throw new Error(
+      `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ${MAX_ID_LENGTH - SCHEMA_MARK.length} characters.`,
+    );
+  }
+  return SCHEMA_MARK + customId;
+}
+
+function readId(id: string): { customId: string; hasSchema: boolean } {
+  const hasSchema = id.startsWith(SCHEMA_MARK);
+  return { customId: hasSchema ? id.slice(SCHEMA_MARK.length) : id, hasSchema };
+}
 
 // ---------------------------------------------------------------------------
 // Request side
@@ -96,7 +137,7 @@ export function toAnthropicBatchRequest(
     };
   }
   return {
-    custom_id: request.customId,
+    custom_id: sentId(request),
     params: params as unknown as MessageCreateParamsNonStreaming,
   };
 }
@@ -221,15 +262,6 @@ function toNeutralError(error: { type?: string; message?: string } | undefined):
   };
 }
 
-function extractText(content: Array<{ type?: string; text?: string }> | undefined): string | null {
-  if (!Array.isArray(content)) return null;
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
-  }
-  return parts.length > 0 ? parts.join("") : null;
-}
-
 function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageData | undefined {
   const usage = message.usage as
     | {
@@ -258,7 +290,7 @@ function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageDat
  * status, which is precisely why the neutral contract models them per request.
  */
 export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV2Outcome {
-  const customId = row.custom_id;
+  const { customId, hasSchema } = readId(row.custom_id);
   const result = row.result;
   switch (result.type) {
     case "succeeded": {
@@ -272,8 +304,13 @@ export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV
       return {
         customId,
         status: "succeeded",
-        // The row itself says that an answer does not fit the output schema of its request.
-        text: message.stop_reason === "schema_enforcement_failed" ? null : extractText(message.content),
+        // With a schema the last text block, else all of them. The row itself says that an
+        // answer does not fit a schema, also in a batch whose ids carry no mark yet.
+        text: hasSchema
+          ? jsonText(message)
+          : message.stop_reason === "schema_enforcement_failed"
+            ? null
+            : allText(message),
         model: typeof message.model === "string" ? message.model : null,
         ...(usage === undefined ? {} : { usage }),
         stopReason: message.stop_reason ?? null,

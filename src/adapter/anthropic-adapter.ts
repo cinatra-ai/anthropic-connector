@@ -42,6 +42,7 @@ import { writeAnthropicLogFile } from "../telemetry";
 import { guardExits, withoutKey } from "../without-key";
 import { listModels } from "../latest-model";
 import { DECLARED_DEFAULT_CLAUDE_MODEL, effortFor, outputLimitFor } from "../model-rules";
+import { allText, jsonText } from "./answer-text";
 // Batch-v2 (cinatra#2396): the pure Message-Batches ⟷ neutral-contract mappers.
 import {
   toAnthropicBatchRequest,
@@ -501,37 +502,6 @@ function ending(message: unknown, inFormat = false): { status: string; incomplet
   return reason && (!REGULAR_STOP_REASONS.includes(reason) || (inFormat && reason === "tool_use"))
     ? { status: "incomplete", incompleteReason: reason }
     : { status: "completed", incompleteReason: null };
-}
-
-type AnswerBlocks = { stop_reason?: string | null; content: Array<{ type: string; text?: string }> };
-
-/** All text blocks of an answer as one text; null when it has none. */
-function allText({ content }: AnswerBlocks): string | null {
-  const blocks = content.filter((block) => block.type === "text");
-  return blocks.length > 0 ? blocks.map((block) => block.text).join("") : null;
-}
-
-/**
- * The text of an answer in a JSON format: the last text block, because an earlier one
- * can hold JSON or a remark around a tool call. None when the provider says that the
- * answer does not fit the schema, and none when it ends with a tool call or a paused
- * turn: its text is a remark then, and the answer would still come.
- *
- * https://platform.claude.com/docs/en/build-with-claude/structured-outputs and its page
- * "Troubleshooting", read on 2026-12-25.
- */
-function jsonText({ stop_reason, content }: AnswerBlocks): string | null {
-  if (["schema_enforcement_failed", "tool_use", "pause_turn"].includes(stop_reason ?? "")) return null;
-  return content.filter((block) => block.type === "text").at(-1)?.text || null;
-}
-
-function extractTextFromMessage(message: { content: Array<{ type: string; text?: string }> }): string | null {
-  for (const block of message.content) {
-    if (block.type === "text" && block.text) {
-      return block.text;
-    }
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,7 +1434,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       await writeAnthropicLogFile({ label: logLabel, kind: "response", body: response });
 
       return {
-        text: input.outputSchema ? jsonText(response) : extractTextFromMessage(response),
+        text: input.outputSchema ? jsonText(response) : allText(response),
         ...ending(response),
         rawBody: JSON.stringify(response),
         usage: extractAnthropicUsage(response),

@@ -15,6 +15,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed: a plain call for an answer in a JSON format whose last allowed step ends with a tool call or a paused turn has no text and is reported as incomplete. The remark before a tool call was given back as the finished answer.
 - Fixed: a row of a batch whose answer does not fit the output schema of its request has no text; its stop reason says why.
 - Fixed: a batch with two requests of the same id is refused before anything is sent.
+- Fixed: a row of a batch request with an output schema gives the last text block; it gave all text blocks as one text. The id sent for such a request begins with `cj1-`, and its row gives back the id of the caller. So such a request takes an id of at most 60 characters, and a request without a schema cannot have an id that begins with `cj1-`. A batch sent before this change is read as before.
+- Fixed: a file input without an output schema gives all text blocks of the answer, as a plain call does; it gave the first one only.
 - Fixed: a model the provider no longer offers is an error with status 404 also when native MCP is used, without a second try.
 - Fixed: the probe of provider-side skills uses the same model as the calls, and its time limit covers the read of the model list.
 - Added: the select of the default model on the setup page offers the models the key's own list names, without previews and models on their way out, and "Latest" with the model it stands for. A chosen model comes first. "Latest" ends a choice.
