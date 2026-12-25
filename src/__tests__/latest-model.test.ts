@@ -881,7 +881,7 @@ describe("an answer in a JSON format", () => {
 
     it("marks the id of a request with a schema, and the row gives the id of the caller back", async () => {
       answer = () => json({ id: "b", processing_status: "in_progress" });
-      const withSchema = ["order", "json-order_1", "cj1-order", "i".repeat(51)];
+      const withSchema = ["order", "json-order_1", "cj1-order", "cj1-3eeb7e96-order", "i".repeat(51)];
       const without = ["i".repeat(64), "cj1-plain", "cj1-00000000-order"];
       await submit([...withSchema.map((id) => requestOf(id, { outputSchema })), ...without.map((id) => requestOf(id))]);
       expect(sentIds()[0]).toBe("cj1-3eeb7e96-order");
@@ -899,6 +899,8 @@ describe("an answer in a JSON format", () => {
     it.each([
       ["with a schema and an id longer than 51 characters", requestOf("i".repeat(52), { outputSchema }), "at most 51 characters"],
       ["without a schema and an id that is a marked one", requestOf("cj1-3eeb7e96-order"), "has the form this connector keeps"],
+      ["with a schema and an empty id", requestOf("", { outputSchema }), "needs an id that is not empty"],
+      ["without a schema and an empty id", requestOf(""), "needs an id that is not empty"],
     ])("is refused before anything is sent for a request %s", async (_case, refused, reason) => {
       await expect(submit([requestOf("other"), refused])).rejects.toThrow(reason);
       expect(requests).toEqual([]);
@@ -908,6 +910,7 @@ describe("an answer in a JSON format", () => {
       ["ids that only begin like a marked one", ["order", "cj1-order"]],
       ["an id whose checksum does not fit", ["order", "cj1-00000000-order"]],
       ["an id with the checksum of another one", ["json", "cj1-3eeb7e96-json"]],
+      ["an id that is the marked form of another one in it", ["order", "cj1-3eeb7e96-order", "other"]],
     ])("reads a batch sent before with %s as before", async (_case, ids) => {
       const rows = await download(ids.map((custom_id) => ({ custom_id, result: succeeded([text("one "), text("two")]) })));
       expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual(
@@ -980,11 +983,14 @@ describe("an answer in a JSON format", () => {
       const rows = await download(
         contents.flatMap(([id, content]) => [
           { custom_id: id, result: succeeded(content) },
-          { custom_id: marked(id), result: succeeded(content) },
+          { custom_id: marked(`${id}-2`), result: succeeded(content) },
         ]),
       );
       expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual(
-        [["no-list", null], ["nothing", null], ["null-block", "rest"]].flatMap((row) => [row, row]),
+        [["no-list", null], ["nothing", null], ["null-block", "rest"]].flatMap(([id, value]) => [
+          [id, value],
+          [`${id}-2`, value],
+        ]),
       );
     });
   });

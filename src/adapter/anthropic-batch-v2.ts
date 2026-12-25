@@ -66,7 +66,8 @@ export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
  * and that id, and the row gives the caller's id back. Only an id of this form whose
  * checksum fits the rest is read so. Every other id is sent and given back unchanged,
  * so a batch that was sent before this rule is read as before, also when its ids begin
- * with `cj1-`.
+ * with `cj1-`. An id of an older batch that already has this exact form is read as a
+ * new one, unless another row would then get the same id (`toNeutralOutcomes`).
  */
 const MARKED_ID = /^cj1-([0-9a-f]{8})-(.+)$/;
 
@@ -85,6 +86,8 @@ function readId(id: string): { customId: string; hasSchema: boolean } {
 }
 
 function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
+  // The provider refuses an empty id; behind the mark it would no longer see that it is one.
+  if (!customId) throw new Error("A batch request needs an id that is not empty.");
   if (outputSchema === undefined) {
     if (readId(customId).hasSchema) {
       throw new Error(
@@ -298,8 +301,11 @@ function extractUsage(message: { usage?: Record<string, unknown> }): LlmUsageDat
  * first-class terminal outcomes on this provider, not derived from a batch-level
  * status, which is precisely why the neutral contract models them per request.
  */
-export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV2Outcome {
-  const { customId, hasSchema } = readId(row.custom_id);
+export function toNeutralOutcome(
+  row: MessageBatchIndividualResponse,
+  keepsId = false,
+): LlmBatchV2Outcome {
+  const { customId, hasSchema } = keepsId ? { customId: row.custom_id, hasSchema: false } : readId(row.custom_id);
   const result = row.result;
   switch (result.type) {
     case "succeeded": {
@@ -358,4 +364,22 @@ export function toNeutralOutcome(row: MessageBatchIndividualResponse): LlmBatchV
         rawBody: JSON.stringify(result),
       };
   }
+}
+
+/**
+ * All rows of a batch → their outcomes. Rows that would get the same id keep their own
+ * ids and are read as before: only a batch sent before the mark can hold such rows.
+ */
+export async function toNeutralOutcomes(
+  results: AsyncIterable<MessageBatchIndividualResponse>,
+): Promise<LlmBatchV2Outcome[]> {
+  const rows: MessageBatchIndividualResponse[] = [];
+  const seen = new Set<string>();
+  const shared = new Set<string>();
+  for await (const row of results) {
+    rows.push(row);
+    const { customId } = readId(row.custom_id);
+    (seen.has(customId) ? shared : seen).add(customId);
+  }
+  return rows.map((row) => toNeutralOutcome(row, shared.has(readId(row.custom_id).customId)));
 }

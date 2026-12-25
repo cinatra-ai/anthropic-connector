@@ -48,7 +48,7 @@ import {
   toAnthropicBatchRequest,
   toNeutralBatchState,
   toNeutralBatchStatus,
-  toNeutralOutcome,
+  toNeutralOutcomes,
 } from "./anthropic-batch-v2";
 import {
   BatchNotSupportedError,
@@ -1540,13 +1540,9 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         if (status !== "ended") {
           throw new BatchResultsNotReadyError("anthropic", batchId, status);
         }
-        const outcomes: LlmBatchV2Outcome[] = [];
         // The results stream is a JSONL decoder — async-iterated, never buffered
         // as one string, so a large batch does not have to fit in memory twice.
-        for await (const row of await client.messages.batches.results(batchId)) {
-          outcomes.push(toNeutralOutcome(row));
-        }
-        return outcomes;
+        return toNeutralOutcomes(await client.messages.batches.results(batchId));
       },
 
       async cancel(batchId: string): Promise<LlmBatchV2State> {
