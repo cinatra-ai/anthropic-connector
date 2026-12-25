@@ -32,6 +32,7 @@
  * verbatim posture as the non-batch `generateWithFileInput` path — and never
  * re-sanitizes. No sanitizer policy lives in this connector.
  */
+import { createHash } from "node:crypto";
 import type { MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
 import type {
   MessageBatch,
@@ -61,37 +62,45 @@ export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
 /**
  * A result row gives back nothing of its request but the id, and the answer to a
  * request with an output schema is read in another way (cinatra-ai/cinatra#7055). So
- * the id sent for such a request has this mark in front, and the row takes it off
- * again: the caller sees its own id. Every other id is sent and given back unchanged,
- * also the ids of a batch that was sent before this rule. The mark is no hexadecimal,
- * so the ids of the host, which are hexadecimal digits, never begin with it.
+ * the id sent for such a request is `cj1-`, the checksum of the caller's id, a hyphen
+ * and that id, and the row gives the caller's id back. Only an id of this form whose
+ * checksum fits the rest is read so. Every other id is sent and given back unchanged,
+ * so a batch that was sent before this rule is read as before, also when its ids begin
+ * with `cj1-`.
  */
-const SCHEMA_MARK = "cj1-";
+const MARKED_ID = /^cj1-([0-9a-f]{8})-(.+)$/;
 
 /** The provider takes an id of at most 64 characters:
  *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
 const MAX_ID_LENGTH = 64;
 
+/** The first eight hexadecimal digits of the SHA-256 of an id. */
+const checksum = (id: string): string => createHash("sha256").update(id).digest("hex").slice(0, 8);
+
+function readId(id: string): { customId: string; hasSchema: boolean } {
+  const [, sum, customId] = MARKED_ID.exec(id) ?? [];
+  return customId !== undefined && sum === checksum(customId)
+    ? { customId, hasSchema: true }
+    : { customId: id, hasSchema: false };
+}
+
 function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
   if (outputSchema === undefined) {
-    if (customId.startsWith(SCHEMA_MARK)) {
+    if (readId(customId).hasSchema) {
       throw new Error(
-        `The batch request id "${customId}" begins with "${SCHEMA_MARK}", which this connector keeps for requests with an output schema.`,
+        `The batch request id "${customId}" has the form this connector keeps for requests with an output schema.`,
       );
     }
     return customId;
   }
-  if (SCHEMA_MARK.length + customId.length > MAX_ID_LENGTH) {
+  const marked = `cj1-${checksum(customId)}-${customId}`;
+  if (marked.length > MAX_ID_LENGTH) {
+    const longest = MAX_ID_LENGTH - (marked.length - customId.length);
     throw new Error(
-      `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ${MAX_ID_LENGTH - SCHEMA_MARK.length} characters.`,
+      `The batch request id "${customId}" is too long: a request with an output schema can have an id of at most ${longest} characters.`,
     );
   }
-  return SCHEMA_MARK + customId;
-}
-
-function readId(id: string): { customId: string; hasSchema: boolean } {
-  const hasSchema = id.startsWith(SCHEMA_MARK);
-  return { customId: hasSchema ? id.slice(SCHEMA_MARK.length) : id, hasSchema };
+  return marked;
 }
 
 // ---------------------------------------------------------------------------

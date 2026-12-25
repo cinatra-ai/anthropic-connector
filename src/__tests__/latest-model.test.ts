@@ -3,6 +3,7 @@
 // `register(ctx)` and the real SDK client run against made-up lists and answers:
 // `globalThis.fetch` is stubbed, so no request leaves the test.
 
+import { createHash } from "node:crypto";
 import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LlmProviderAdapter } from "@cinatra-ai/sdk-extensions/llm-provider-adapter-contract";
@@ -875,25 +876,43 @@ describe("an answer in a JSON format", () => {
 
     const sentIds = () => (requests[0].requests as Array<{ custom_id: string }>).map(({ custom_id }) => custom_id);
 
+    /** The id sent for a request with a schema. */
+    const marked = (id: string) => `cj1-${createHash("sha256").update(id).digest("hex").slice(0, 8)}-${id}`;
+
     it("marks the id of a request with a schema, and the row gives the id of the caller back", async () => {
       answer = () => json({ id: "b", processing_status: "in_progress" });
-      const ids = ["order", "json-order_1", "cj1-order", "i".repeat(60)];
-      await submit([...ids.map((id) => requestOf(id, { outputSchema })), requestOf("i".repeat(64))]);
-      expect(sentIds()).toEqual([...ids.map((id) => `cj1-${id}`), "i".repeat(64)]);
-      expect(requests[0].requests).toContainEqual({
-        custom_id: "cj1-order",
-        params: expect.objectContaining({ output_config: { effort: "medium", format: { type: "json_schema", schema: outputSchema } } }),
-      });
+      const withSchema = ["order", "json-order_1", "cj1-order", "i".repeat(51)];
+      const without = ["i".repeat(64), "cj1-plain", "cj1-00000000-order"];
+      await submit([...withSchema.map((id) => requestOf(id, { outputSchema })), ...without.map((id) => requestOf(id))]);
+      expect(sentIds()[0]).toBe("cj1-3eeb7e96-order");
+      expect(sentIds()).toEqual([...withSchema.map(marked), ...without]);
+      const sent = requests[0].requests as Array<{ params: Record<string, unknown> }>;
+      expect(sent.map(({ params }) => params.output_config)).toEqual([
+        ...withSchema.map(() => ({ effort: "medium", format: { type: "json_schema", schema: outputSchema } })),
+        ...without.map(() => ({ effort: "medium" })),
+      ]);
+      for (const { params } of sent) expect(params).not.toHaveProperty("tools");
       const rows = await download(sentIds().map((custom_id) => ({ custom_id, result: succeeded([text("{}")]) })));
-      expect(rows.map((row) => row.customId)).toEqual([...ids, "i".repeat(64)]);
+      expect(rows.map((row) => row.customId)).toEqual([...withSchema, ...without]);
     });
 
     it.each([
-      ["with a schema and an id longer than 60 characters", requestOf("i".repeat(61), { outputSchema }), "at most 60 characters"],
-      ["without a schema and an id that begins with the mark", requestOf("cj1-order"), 'begins with "cj1-"'],
+      ["with a schema and an id longer than 51 characters", requestOf("i".repeat(52), { outputSchema }), "at most 51 characters"],
+      ["without a schema and an id that is a marked one", requestOf("cj1-3eeb7e96-order"), "has the form this connector keeps"],
     ])("is refused before anything is sent for a request %s", async (_case, refused, reason) => {
       await expect(submit([requestOf("other"), refused])).rejects.toThrow(reason);
       expect(requests).toEqual([]);
+    });
+
+    it.each([
+      ["ids that only begin like a marked one", ["order", "cj1-order"]],
+      ["an id whose checksum does not fit", ["order", "cj1-00000000-order"]],
+      ["an id with the checksum of another one", ["json", "cj1-3eeb7e96-json"]],
+    ])("reads a batch sent before with %s as before", async (_case, ids) => {
+      const rows = await download(ids.map((custom_id) => ({ custom_id, result: succeeded([text("one "), text("two")]) })));
+      expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual(
+        ids.map((id) => [id, "one two"]),
+      );
     });
 
     const thinking = { type: "thinking", thinking: "Which form?", signature: "s" };
@@ -904,10 +923,11 @@ describe("an answer in a JSON format", () => {
       ["a tool block between them", [text("I look first."), toolUse, text('{"a":1}')], '{"a":1}', 'I look first.{"a":1}'],
       ["a thinking block between them", [text('{"a":'), thinking, text('{"a":1}'), thinking], '{"a":1}', '{"a":{"a":1}'],
       ["a last text block that holds none", [text("I look first."), { type: "text" }], null, "I look first."],
+      ["a last text block that is empty", [text("I look first."), text("")], null, "I look first."],
       ["no text block", [thinking], null, null],
     ])("reads a row with %s", async (_case, content, ofSchema, ofNone) => {
       const rows = await download([
-        { custom_id: "cj1-json", result: succeeded(content) },
+        { custom_id: marked("json"), result: succeeded(content) },
         { custom_id: "plain", result: succeeded(content) },
       ]);
       expect(rows).toMatchObject([
@@ -919,7 +939,7 @@ describe("an answer in a JSON format", () => {
     it("gives no text for a row whose answer does not fit the schema, also without the mark", async () => {
       const result = succeeded([text("{}")], "schema_enforcement_failed");
       const rows = await download([
-        { custom_id: "cj1-unfit", result },
+        { custom_id: marked("unfit"), result },
         { custom_id: "sent-before", result },
       ]);
       expect(rows).toMatchObject([
@@ -930,10 +950,10 @@ describe("an answer in a JSON format", () => {
 
     it("gives the id of the caller back for a row without an answer", async () => {
       const rows = await download([
-        { custom_id: "cj1-bad", result: { type: "errored", error: { type: "error", error: { type: "api_error", message: "m" } } } },
-        { custom_id: "cj1-gone", result: { type: "canceled" } },
-        { custom_id: "cj1-late", result: { type: "expired" } },
-        { custom_id: "cj1-new", result: { type: "later" } },
+        { custom_id: marked("bad"), result: { type: "errored", error: { type: "error", error: { type: "api_error", message: "m" } } } },
+        { custom_id: marked("gone"), result: { type: "canceled" } },
+        { custom_id: marked("late"), result: { type: "expired" } },
+        { custom_id: marked("new"), result: { type: "later" } },
       ]);
       expect(rows.map((row) => [row.customId, row.status])).toEqual([
         ["bad", "errored"],
@@ -960,7 +980,7 @@ describe("an answer in a JSON format", () => {
       const rows = await download(
         contents.flatMap(([id, content]) => [
           { custom_id: id, result: succeeded(content) },
-          { custom_id: `cj1-${id}`, result: succeeded(content) },
+          { custom_id: marked(id), result: succeeded(content) },
         ]),
       );
       expect(rows.map((row) => [row.customId, row.status === "succeeded" && row.text])).toEqual(
