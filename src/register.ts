@@ -42,11 +42,7 @@ import {
   saveAnthropicSkillSyncEnabled,
   CLAUDE_MODELS,
 } from "./index";
-// Logging authority (cinatra#1715 D2, core PR #1969): the connector-local
-// request-log writer + its persisted-authority settings reader, exposed on the
-// llm-provider-surface below so the host routes anthropic logging through this
-// connector (mirroring openai/gemini).
-import { getAnthropicLoggingSettings, writeAnthropicLogFile } from "./telemetry";
+import { getAnthropicLoggingSettings, saveAnthropicLoggingSettings, writeAnthropicLogFile } from "./telemetry";
 // cinatra.llmProvider ABI v2 native-skills probe (cinatra-ai/cinatra#2093).
 import { probeNativeSkills } from "./native-skills-probe";
 import { ANTHROPIC_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
@@ -76,12 +72,6 @@ const PACKAGE_NAME = "@cinatra-ai/anthropic-connector";
 type HostConnectorConfigShape = {
   read<T>(connectorId: string, fallback: T): T;
   write(connectorId: string, value: unknown): void;
-  // PHYSICAL row delete — the host connector-config service publishes this
-  // (used to purge the legacy `anthropic_connection` DB-fallback credential).
-  delete(connectorId: string): void;
-};
-type HostAnthropicConnectionShape = {
-  readRowFromDatabase: AnthropicConnectorDeps["readAnthropicConnectionFromDatabase"];
 };
 type HostRuntimeModeShape = { isDevelopment(): boolean };
 
@@ -144,16 +134,12 @@ function nangoSystem(ctx: ExtensionHostContext): NangoSystemSurface {
  * resolution (probe-safe). */
 function buildHostBoundDeps(ctx: ExtensionHostContext): AnthropicConnectorDeps {
   const config = () => hostService<HostConnectorConfigShape>(ctx, "@cinatra-ai/host:connector-config");
-  const connection = () =>
-    hostService<HostAnthropicConnectionShape>(ctx, "@cinatra-ai/host:anthropic-connection");
   const runtimeMode = () => hostService<HostRuntimeModeShape>(ctx, "@cinatra-ai/host:runtime-mode");
   const nango = () => nangoSystem(ctx);
   return {
     readConnectorConfigFromDatabase: <T,>(connectorId: string, fallback: T): T =>
       config().read(connectorId, fallback),
     writeConnectorConfigToDatabase: (connectorId, value) => config().write(connectorId, value),
-    deleteConnectorConfigFromDatabase: (connectorId) => config().delete(connectorId),
-    readAnthropicConnectionFromDatabase: () => connection().readRowFromDatabase(),
     isAppDevelopmentMode: () => runtimeMode().isDevelopment(),
     // Nango connection-storage members delegate to the connector-authored
     // nango-system surface at CALL time (key maps are getters for the same
@@ -242,17 +228,8 @@ export function register(ctx: ExtensionHostContext): void {
       models: [DECLARED_DEFAULT_CLAUDE_MODEL, ...CLAUDE_MODELS],
       // The prices this connector states for its models (cinatra#5066).
       readPricing: () => readAnthropicModelPrices(),
-      // Logging authority cutover (cinatra#1715 D2, core PR #1969): the host's
-      // packages/llm resolves the anthropic request-log writer + its settings
-      // reader through this surface (mirroring openai/gemini) instead of an
-      // in-tree copy — core's `writeLlmLogFile` routes anthropic through
-      // `writeProviderLogFile("anthropic", …)`. The writer keeps the connector's
-      // STATELESS logging-enabled gate (the persisted `anthropic-logging`
-      // connector-config key) + Bearer redaction; absence host-side degrades to
-      // a no-op. The admin WRITE path stays host-side (`saveAnthropicLoggingSettings`
-      // → the same key), so NO `saveLoggingSettings` is exposed — this connector
-      // only READS the flag.
-      getLoggingSettings: () => getAnthropicLoggingSettings(),
+      getLoggingSettings: getAnthropicLoggingSettings,
+      saveLoggingSettings: saveAnthropicLoggingSettings,
       logDirectory: ctx.logger?.captureDirectory?.(ANTHROPIC_LOG_CAPTURE_CHANNEL) ?? "",
       writeLogFile: (input: { label: string; kind: "request" | "response"; body: unknown }) =>
         writeAnthropicLogFile({ label: input.label, kind: input.kind, body: input.body }),

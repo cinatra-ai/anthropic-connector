@@ -1,12 +1,3 @@
-// Credential-lifecycle unit tests for the anthropic connector's index.ts:
-//   - verify-before-persist: import WITHOUT the auto-pointer, forceRefresh
-//     readback compare, save the pointer ONLY on match;
-//   - pointer-gated read: getConfiguredAnthropicConnection never reads a Nango
-//     credential without a saved pointer (no deterministic fallback);
-//   - full disconnect on clear: the legacy `anthropic_connection` DB-fallback
-//     row is physically purged (even if the Nango deletion fails);
-//   - status consults the legacy fallback so it matches real behaviour.
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -14,6 +5,7 @@ import {
   saveAnthropicAPISettings,
   clearAnthropicAPISettings,
   getAnthropicAPIStatus,
+  getAnthropicAPISettings,
   getAnthropicSkillSyncCapabilityReady,
   getAnthropicSkillSyncEnabled,
   saveAnthropicSkillSyncEnabled,
@@ -130,18 +122,19 @@ describe("getConfiguredAnthropicConnection — pointer-gated read (finding 1)", 
     expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1", undefined);
   });
 
-  it("falls back to the legacy DB row when there is no Nango pointer", async () => {
+  it("ignores the legacy DB row when there is no Nango pointer", async () => {
     makeDeps({ configured: true, savedConnection: null, dbRow: { apiKey: "sk-legacy" } });
-    await expect(getConfiguredAnthropicConnection()).resolves.toMatchObject({ apiKey: "sk-legacy" });
+    await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
   });
 });
 
 describe("saveAnthropicAPISettings — verify-before-persist (finding 1)", () => {
-  it("imports WITHOUT connectorKey, verifies the readback, THEN saves the pointer and purges the legacy row", async () => {
-    const { nango, deps } = makeDeps({
+  it("imports WITHOUT connectorKey, verifies the readback, THEN saves the pointer and writes only its own settings", async () => {
+    const { nango, store } = makeDeps({
       configured: true,
       savedConnection: null,
       credentials: { apiKey: "sk-new" },
+      settings: { mcpMode: "native", promptCachingEnabled: false },
       dbRow: { apiKey: "sk-legacy" },
     });
     await saveAnthropicAPISettings({ apiKey: "  sk-new  " });
@@ -170,8 +163,10 @@ describe("saveAnthropicAPISettings — verify-before-persist (finding 1)", () =>
     expect(nango.saveConnectionRecord.mock.invocationCallOrder[0]).toBeGreaterThan(
       nango.getCredentials.mock.invocationCallOrder[0],
     );
-    // The legacy plaintext fallback is purged on a verified save.
-    expect(deps.deleteConnectorConfigFromDatabase).toHaveBeenCalledWith("anthropic_connection");
+    expect(store).toStrictEqual({
+      anthropic: { mcpMode: "native", promptCachingEnabled: false, lastSavedAt: expect.any(String) },
+      anthropic_connection: { apiKey: "sk-legacy" },
+    });
   });
 
   it("THROWS on a readback mismatch, rolls back (deletes the credential + drops the pointer), and does NOT save a pointer; the message carries no token", async () => {
@@ -246,35 +241,37 @@ describe("saveAnthropicAPISettings — verify-before-persist (finding 1)", () =>
 });
 
 describe("clearAnthropicAPISettings — full disconnect (finding 2)", () => {
-  it("purges local settings, the legacy DB row, and the Nango connection + records", async () => {
-    const { nango, deps } = makeDeps({
+  it("clears only its own settings and the Nango connection and records", async () => {
+    const { nango, store } = makeDeps({
       configured: true,
       savedConnection: { providerConfigKey: PCK, connectionId: CID },
+      settings: { mcpMode: "native" },
       dbRow: { apiKey: "sk-legacy" },
     });
     await clearAnthropicAPISettings();
-    expect(deps.deleteConnectorConfigFromDatabase).toHaveBeenCalledWith("anthropic_connection");
+    expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "sk-legacy" } });
     expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
     expect(nango.clearConnectionRecords).toHaveBeenCalledWith("claude");
     // After clear, nothing resolves the credential anymore.
     await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
   });
 
-  it("purges the legacy DB row even when the Nango deletion fails", async () => {
-    const { deps } = makeDeps({
+  it("clears only its own settings even when the Nango deletion fails", async () => {
+    const { store } = makeDeps({
       configured: true,
       savedConnection: { providerConfigKey: PCK, connectionId: CID },
+      settings: { mcpMode: "native" },
       dbRow: { apiKey: "sk-legacy" },
       deleteConnectionImpl: async () => {
         throw new Error("nango down");
       },
     });
     await expect(clearAnthropicAPISettings()).rejects.toThrow(/nango down/);
-    expect(deps.deleteConnectorConfigFromDatabase).toHaveBeenCalledWith("anthropic_connection");
+    expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "sk-legacy" } });
   });
 });
 
-describe("getAnthropicAPIStatus — consults the legacy fallback (finding 2)", () => {
+describe("getAnthropicAPIStatus", () => {
   it("connected via the saved Nango pointer", () => {
     makeDeps({
       configured: true,
@@ -285,9 +282,15 @@ describe("getAnthropicAPIStatus — consults the legacy fallback (finding 2)", (
     expect(s.detail).toContain("acct");
   });
 
-  it("connected via the legacy DB fallback when there is no pointer (calls actually work off it)", () => {
+  it("ignores the legacy row when there is no saved connection", () => {
     makeDeps({ configured: true, savedConnection: null, dbRow: { apiKey: "sk-legacy" } });
-    expect(getAnthropicAPIStatus().status).toBe("connected");
+    expect(getAnthropicAPIStatus().status).toBe("not_connected");
+  });
+
+  it("ignores a key in the settings row", () => {
+    makeDeps({ settings: { apiKey: "fake", lastSavedAt: "then" } });
+    expect(getAnthropicAPISettings()).toStrictEqual({ lastSavedAt: "then" });
+    expect(getAnthropicAPIStatus().status).toBe("not_connected");
   });
 
   it("not_connected when neither a pointer nor a legacy row exists", () => {
