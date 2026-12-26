@@ -5,7 +5,8 @@
  * `output_config.format.schema` with a 400 (cinatra-ai/cinatra#2339). The host hands over
  * the plain schema of its caller; this module leaves those keywords out and says each one
  * in the `description` of its subschema, so the model still reads it. The caller checks
- * the answer against its own schema.
+ * the answer against its own schema. Where dropping a limit could reject an answer
+ * the caller allows, we also relax the surrounding rule and describe it here.
  *
  * The sets below are what the API was SEEN to refuse, in a keyword matrix run against
  * `claude-sonnet-4-6` on 2026-08-03. The published list is broader: it names `minLength`
@@ -71,10 +72,12 @@ const SINGLE_SCHEMA_KEYWORDS = [
   "unevaluatedItems",
   "unevaluatedProperties",
   "contentSchema",
+  "items",
+  "additionalProperties",
 ] as const;
 
 /** Keywords whose value is an array of subschemas. */
-const SCHEMA_ARRAY_KEYWORDS = ["allOf", "anyOf", "oneOf", "prefixItems"] as const;
+const SCHEMA_ARRAY_KEYWORDS = ["items", "additionalProperties", "allOf", "anyOf", "oneOf", "prefixItems"] as const;
 
 /**
  * Keywords whose value is a `{ name: subschema }` map. In the older `dependencies` a value
@@ -133,18 +136,50 @@ function describeDroppedConstraint(keyword: string, value: unknown): string {
   }
 }
 
-/**
- * Append-only description merge. The restatement is explicitly labelled as
- * unenforced so a reader (human or model) is never misled into believing the
- * response format itself guarantees the constraint.
- */
-function withRestatedConstraints(
-  node: Record<string, unknown>,
-  dropped: { keyword: string; value: unknown }[],
-): void {
-  if (dropped.length === 0) return;
-  const restated = dropped.map((d) => describeDroppedConstraint(d.keyword, d.value)).join("; ");
-  const sentence = `Constraints (not enforced by the response format — you must satisfy them): ${restated}.`;
+// Stop before expanding a shared or circular rule into a huge description.
+function describeRule(prefix: string, rule: unknown): string {
+  let remaining = 500;
+  let json = "";
+  const write = (value: unknown): void => {
+    if (--remaining < 0 || json.length > 1000) throw new RangeError();
+    if (Array.isArray(value)) {
+      json += "[";
+      for (let i = 0; i < value.length; i++) {
+        if (i) json += ",";
+        write(value[i]);
+      }
+      json += "]";
+    } else if (isPlainObject(value)) {
+      json += "{";
+      let first = true;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        if (!first) json += ",";
+        first = false;
+        write(key);
+        json += ":";
+        write(value[key]);
+      }
+      json += "}";
+    } else {
+      if (typeof value === "string" && value.length > 1000) throw new RangeError();
+      const literal = JSON.stringify(value);
+      if (literal === undefined) throw new TypeError();
+      json += literal;
+    }
+  };
+  try {
+    write(rule);
+    if (json.length <= 1000) return prefix + json;
+  } catch {
+    // The caller still has the full rule.
+  }
+  return "the caller's schema has one more rule here that is too long to repeat";
+}
+
+function withRestatedConstraints(node: Record<string, unknown>, dropped: string[]): void {
+  if (!dropped.length) return;
+  const sentence = `Constraints (not enforced by the response format — you must satisfy them): ${dropped.join("; ")}.`;
   const existing = typeof node.description === "string" ? node.description.trim() : "";
   node.description = existing.length > 0 ? `${existing} ${sentence}` : sentence;
 }
@@ -156,7 +191,7 @@ type Traversal = {
    * cannot legally be cyclic, but `outputSchema` is a plain in-process object
    * handed to us by callers, so a cycle is reachable via a programming error.
    */
-  active: WeakSet<object>;
+  active: WeakMap<object, () => Record<string, unknown>>;
   /**
    * Result per input node. This is what makes a SHARED subschema
    * work: a schema may legitimately reuse one object for several properties
@@ -170,9 +205,12 @@ type Traversal = {
    * shallower place. It serves an equal or deeper one, where a new visit would reach
    * no further; without that, shared parts would double the visits at each level.
    */
-  memo: WeakMap<object, { result: unknown; cutAt: number | null }>;
+  memo: WeakMap<object, { result: unknown; hasRef: boolean; cutAt: number | null }>;
   /** How often the visit stopped early so far: at the depth ceiling or at a cycle. */
   cuts: number;
+  // Count references below each child, including those reached through a shared schema.
+  refs: number;
+  pointers?: Set<string>;
 };
 
 /**
@@ -186,63 +224,67 @@ function acceptedNode(node: unknown, depth: number, state: Traversal): unknown {
   if (known && (known.cutAt === null || depth >= known.cutAt)) {
     // What holds an incomplete result is incomplete too.
     if (known.cutAt !== null) state.cuts += 1;
+    if (known.hasRef) state.refs++;
     return known.result;
   }
-  if (depth > MAX_DEPTH || state.active.has(node)) {
+  const ancestor = state.active.get(node);
+  if (depth > MAX_DEPTH || ancestor) {
     state.cuts += 1;
-    return node;
+    // A cut may hide a reference. Close cycles on the copy only once we
+    // know the document needs changes, so a second pass sees no old limits.
+    if (!state.pointers) return node;
+    state.refs++;
+    return ancestor ? ancestor() : node;
   }
-  state.active.add(node);
   const cutsBefore = state.cuts;
-
-  const dropped: { keyword: string; value: unknown }[] = [];
+  const refsBefore = state.refs;
+  if (state.pointers) {
+    for (const key of ["$ref", "$dynamicRef", "$recursiveRef"]) {
+      const ref = node[key];
+      if (typeof ref !== "string") continue;
+      state.refs++;
+      if (ref.startsWith("#/")) state.pointers.add(ref);
+    }
+  }
+  const dropped: string[] = [];
   let next: Record<string, unknown> | null = null;
   const mutable = (): Record<string, unknown> => (next ??= { ...node });
 
+  state.active.set(node, mutable);
   for (const keyword of UNSUPPORTED_KEYWORDS) {
     if (Object.prototype.hasOwnProperty.call(node, keyword)) {
-      dropped.push({ keyword, value: node[keyword] });
+      dropped.push(describeDroppedConstraint(keyword, node[keyword]));
       delete mutable()[keyword];
     }
   }
 
   // `format` is value-gated, not keyword-gated: supported values stay.
   if (typeof node.format === "string" && !SUPPORTED_STRING_FORMATS.includes(node.format)) {
-    dropped.push({ keyword: "format", value: node.format });
+    dropped.push(describeDroppedConstraint("format", node.format));
     delete mutable().format;
   }
 
-  const replaceChild = (key: string, value: unknown) => {
-    mutable()[key] = value;
+  const loosened = new Set<string>();
+  const visit = (keyword: string, child: unknown) => {
+    const before = state.refs;
+    const accepted = acceptedNode(child, depth + 1, state);
+    if (accepted !== child || state.refs !== before) loosened.add(keyword);
+    return accepted;
   };
 
   for (const keyword of SINGLE_SCHEMA_KEYWORDS) {
     const child = node[keyword];
     if (!isPlainObject(child)) continue;
-    const accepted = acceptedNode(child, depth + 1, state);
-    if (accepted !== child) replaceChild(keyword, accepted);
+    const accepted = visit(keyword, child);
+    if (accepted !== child) mutable()[keyword] = accepted;
   }
 
-  // `items` is polymorphic: a single subschema (2020-12) or a tuple of
-  // subschemas (draft-07 and earlier). `additionalProperties` is a subschema
-  // when it is an object and a boolean otherwise (the `false` that every
-  // structured-output surface requires).
-  for (const keyword of ["items", "additionalProperties"] as const) {
-    const child = node[keyword];
-    if (isPlainObject(child)) {
-      const accepted = acceptedNode(child, depth + 1, state);
-      if (accepted !== child) replaceChild(keyword, accepted);
-    } else if (Array.isArray(child)) {
-      const accepted = child.map((entry) => acceptedNode(entry, depth + 1, state));
-      if (accepted.some((entry, i) => entry !== child[i])) replaceChild(keyword, accepted);
-    }
-  }
-
+  // Older drafts also allow a tuple of schemas in items.
   for (const keyword of SCHEMA_ARRAY_KEYWORDS) {
     const child = node[keyword];
     if (!Array.isArray(child)) continue;
-    const accepted = child.map((entry) => acceptedNode(entry, depth + 1, state));
-    if (accepted.some((entry, i) => entry !== child[i])) replaceChild(keyword, accepted);
+    const accepted = child.map((entry) => visit(keyword, entry));
+    if (accepted.some((entry, i) => entry !== child[i])) mutable()[keyword] = accepted;
   }
 
   for (const keyword of SCHEMA_MAP_KEYWORDS) {
@@ -252,14 +294,58 @@ function acceptedNode(node: unknown, depth: number, state: Traversal): unknown {
     const accepted = Object.fromEntries(
       Object.entries(child).map(([name, value]) => [name, acceptedNode(value, depth + 1, state)]),
     );
-    if (Object.keys(child).some((name) => accepted[name] !== child[name])) replaceChild(keyword, accepted);
+    if (Object.keys(child).some((name) => accepted[name] !== child[name])) mutable()[keyword] = accepted;
+  }
+
+  // More matches can violate a negation, overlap alternatives, switch the
+  // conditional branch or exceed a count. Keep successful branches for
+  // unevaluatedProperties and unevaluatedItems.
+  const append = (part: unknown) => {
+    const target = mutable();
+    target.allOf = [...(Array.isArray(target.allOf) ? target.allOf : []), part];
+  };
+  if (loosened.has("not")) {
+    delete mutable().not;
+    dropped.push(describeRule("must not match ", node.not));
+  }
+  if (loosened.has("oneOf")) {
+    const target = mutable();
+    if ("anyOf" in target) append({ anyOf: target.oneOf });
+    else target.anyOf = target.oneOf;
+    delete target.oneOf;
+    dropped.push(describeRule("must match exactly one of ", node.oneOf));
+  }
+  if (loosened.has("if")) {
+    const target = mutable();
+    const yes = "then" in target ? { allOf: [target.if, target.then] } : target.if;
+    append({ anyOf: [yes, target.else ?? {}] });
+    const rule: Record<string, unknown> = {};
+    for (const key of ["if", "then", "else"]) {
+      if (key in node) rule[key] = node[key];
+      delete target[key];
+    }
+    dropped.push(describeRule("follow ", rule));
+  }
+  if (loosened.has("contains") && "maxContains" in node) {
+    delete mutable().maxContains;
+    const unit = node.maxContains === 1 ? "item" : "items";
+    dropped.push(describeRule(`at most ${node.maxContains} ${unit} matching `, node.contains));
   }
 
   state.active.delete(node);
   const result = next === null ? node : next;
   if (next !== null) withRestatedConstraints(next, dropped);
-  state.memo.set(node, { result, cutAt: state.cuts === cutsBefore ? null : depth });
+  state.memo.set(node, { result, hasRef: state.refs !== refsBefore, cutAt: state.cuts === cutsBefore ? null : depth });
   return result;
+}
+
+function hasPointer(schema: unknown, pointer: string): boolean {
+  for (const token of decodeURIComponent(pointer.slice(2)).split("/")) {
+    const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!schema || typeof schema !== "object" || !Object.hasOwn(schema, key)) return false;
+    schema = (schema as Record<string, unknown>)[key];
+  }
+  return true;
 }
 
 /**
@@ -269,7 +355,19 @@ function acceptedNode(node: unknown, depth: number, state: Traversal): unknown {
  */
 export function acceptedOutputSchema(outputSchema: Record<string, unknown>): Record<string, unknown> {
   try {
-    return acceptedNode(outputSchema, 0, { active: new WeakSet(), memo: new WeakMap(), cuts: 0 }) as Record<string, unknown>;
+    const visit = (pointers?: Set<string>) =>
+      acceptedNode(outputSchema, 0, {
+        active: new WeakMap(), memo: new WeakMap(), cuts: 0, refs: 0, pointers,
+      }) as Record<string, unknown>;
+    // A reference can point to a rule changed elsewhere in the document.
+    if (visit() === outputSchema) return outputSchema;
+    const pointers = new Set<string>();
+    const changed = visit(pointers);
+    // A pointer into a removed or moved branch would leave the schema invalid.
+    for (const pointer of pointers) {
+      if (!hasPointer(changed, pointer) && hasPointer(outputSchema, pointer)) return outputSchema;
+    }
+    return changed;
   } catch (err) {
     console.warn(
       "[anthropic] the output schema could not be read and stays unchanged:",
