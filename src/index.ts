@@ -76,7 +76,11 @@ export const anthropicAPIConnectionPackage: HostRequiredPackageDefinition = {
 };
 
 function readSettings() {
-  return getAnthropicDeps().readConnectorConfigFromDatabase<AnthropicAPISettings>("anthropic", {});
+  // Keep stored API keys out of settings we write or return.
+  const { apiKey: _apiKey, ...settings } = getAnthropicDeps().readConnectorConfigFromDatabase<
+    AnthropicAPISettings & { apiKey?: unknown }
+  >("anthropic", {});
+  return settings;
 }
 
 function writeSettings(value: AnthropicAPISettings) {

@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getConfiguredAnthropicConnection,
   saveAnthropicAPISettings,
+  saveDefaultClaudeModel,
+  saveMcpMode,
+  saveAnthropicPromptCachingEnabled,
   clearAnthropicAPISettings,
   getAnthropicAPIStatus,
   getAnthropicAPISettings,
@@ -125,6 +128,33 @@ describe("getConfiguredAnthropicConnection — pointer-gated read (finding 1)", 
   it("ignores the legacy DB row when there is no Nango pointer", async () => {
     makeDeps({ configured: true, savedConnection: null, dbRow: { apiKey: "sk-legacy" } });
     await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
+  });
+});
+
+describe("settings with a stored API key", () => {
+  const preferences = { defaultModel: "model-a", mcpMode: "native", promptCachingEnabled: false };
+  const settings = Object.freeze({ ...preferences, apiKey: "sk-old" });
+
+  it("keeps the old key out of the verified save and its return value", async () => {
+    const { store } = makeDeps({ settings, credentials: { apiKey: "sk-new" } });
+    const result = await saveAnthropicAPISettings({ apiKey: "sk-new" });
+
+    for (const value of [store.anthropic, result]) {
+      expect(value).toStrictEqual({ ...preferences, lastSavedAt: expect.any(String) });
+      expect(JSON.stringify(value)).not.toContain(settings.apiKey);
+    }
+  });
+
+  it.each([
+    ["default model", () => saveDefaultClaudeModel("model-b"), { defaultModel: "model-b" }],
+    ["MCP mode", () => saveMcpMode("function-tools"), { mcpMode: "function-tools" }],
+    ["prompt caching", () => saveAnthropicPromptCachingEnabled(true), { promptCachingEnabled: true }],
+  ] as const)("keeps the old key out of the %s write", (_, save, change) => {
+    const { store } = makeDeps({ settings });
+    save();
+
+    expect(store.anthropic).toStrictEqual({ ...preferences, ...change });
+    expect(JSON.stringify(store.anthropic)).not.toContain(settings.apiKey);
   });
 });
 
