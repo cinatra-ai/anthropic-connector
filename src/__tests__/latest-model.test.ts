@@ -800,6 +800,31 @@ describe("an answer in a JSON format", () => {
     });
   });
 
+  it("is asked for in the form the provider takes, in every call", async () => {
+    const plain = { type: "object", properties: { score: { type: "number", minimum: 0 } } };
+    const adapter = (await createAdapter())!;
+    const ask = { system: "s", prompt: "u", outputSchema: plain };
+    await adapter.generate(ask);
+    for (const [, tool] of native) await adapter.generate({ ...ask, tools: [tool] as never });
+    await adapter.generateWithFileInput!({ ...ask, fileId: "f" });
+    const formats = requests.map((body) => (body.output_config as { format: unknown }).format);
+    expect(formats).toEqual(
+      Array(4).fill({
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: {
+            score: {
+              type: "number",
+              description:
+                "Constraints (not enforced by the response format — you must satisfy them): minimum 0 (inclusive).",
+            },
+          },
+        },
+      }),
+    );
+  });
+
   it("is the last text block", async () => {
     answer = answerWith(message([text('{"a":'), text('{"a":1}')]));
     const adapter = (await createAdapter())!;

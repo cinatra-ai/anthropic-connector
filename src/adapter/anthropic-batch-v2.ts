@@ -26,11 +26,9 @@
  * and "this request succeeded" are genuinely different facts. v2 models them
  * separately for exactly that reason.
  *
- * SANITIZATION. `LlmBatchV2Request.outputSchema` arrives ALREADY SANITIZED for
- * Anthropic from the core→adapter seam (cinatra#2339/#2343). This module emits
- * it VERBATIM into `output_config.format.schema` — the same slot and the same
- * verbatim posture as the non-batch `generateWithFileInput` path — and never
- * re-sanitizes. No sanitizer policy lives in this connector.
+ * OUTPUT SCHEMA. `LlmBatchV2Request.outputSchema` is the caller's plain schema.
+ * It goes into `output_config.format.schema` in the form Anthropic takes
+ * (`./output-schema`), as in every non-batch call.
  */
 import { createHash } from "node:crypto";
 import type { MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
@@ -40,6 +38,7 @@ import type {
   BatchCreateParams,
 } from "@anthropic-ai/sdk/resources/messages/batches";
 import { allText, jsonText } from "./answer-text";
+import { acceptedOutputSchema } from "./output-schema";
 import { DEFAULT_ANSWER_TOKENS, effortFor, outputLimitFor, takesTemperature } from "../model-rules";
 import type {
   LlmBatchV2Counts,
@@ -66,7 +65,7 @@ export const ANTHROPIC_BATCH_DEFAULT_MAX_TOKENS = DEFAULT_ANSWER_TOKENS;
  * and that id. A row takes apart an id of this form whose checksum fits the rest, and
  * gives every other id back as it is.
  */
-const MARKED_ID = /^cj1-([0-9a-f]{8})-(.+)$/s;
+const MARKED_ID = /^cj1-([0-9a-f]{8})-([^]+)$/;
 
 /** The provider takes an id of at most 64 characters:
  *  https://platform.claude.com/docs/en/build-with-claude/batch-processing, read on 2026-12-25. */
@@ -112,7 +111,7 @@ function sentId({ customId, outputSchema }: LlmBatchV2Request): string {
  *
  * `system` rides the top-level Messages `system` field (Anthropic has no
  * "system role" message), and `output_config.format` carries the
- * already-sanitized JSON Schema. The output limit, the effort and whether a
+ * output schema in the form Anthropic takes. The output limit, the effort and whether a
  * temperature is sent depend on the model (`../model-rules`).
  */
 export function toAnthropicBatchRequest(
@@ -138,11 +137,9 @@ export function toAnthropicBatchRequest(
   if (effort || request.outputSchema !== undefined) {
     params.output_config = {
       ...(effort ? { effort } : {}),
-      // VERBATIM — the schema was sanitized core-side. Same slot the non-batch
-      // structured path uses.
       ...(request.outputSchema === undefined
         ? {}
-        : { format: { type: "json_schema", schema: request.outputSchema } }),
+        : { format: { type: "json_schema", schema: acceptedOutputSchema(request.outputSchema) } }),
     };
   }
   return {
