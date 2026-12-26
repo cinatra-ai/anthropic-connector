@@ -290,28 +290,38 @@ function gate() {
   return { wait, release };
 }
 
-function makeService(pause?: string) {
+const pair = (provider: unknown, id: unknown) => JSON.stringify([provider, id]);
+const current = pair(PCK, CID);
+
+function makeService(pause?: string, savedConnection = { providerConfigKey: PCK, connectionId: CID }) {
   const { wait, release } = gate();
-  const keys = new Map([[CID, "old"]]);
+  const keys = new Map([[pair(savedConnection.providerConfigKey, savedConnection.connectionId), "old"]]);
   const { nango, store } = makeDeps({
-    savedConnection: { providerConfigKey: PCK, connectionId: CID },
+    savedConnection,
     settings: { mcpMode: "native" },
     dbRow: { apiKey: "legacy" },
-    deleteConnectionImpl: async (_, id) => {
+    deleteConnectionImpl: async (provider, id) => {
       if (pause === "delete") await wait;
-      keys.delete(id);
+      keys.delete(pair(provider, id));
     },
   });
-  nango.importConnection.mockImplementation(async ({ connectionId, credentials }) => {
+  nango.importConnection.mockImplementation(async ({ providerConfigKey, connectionId, credentials }) => {
     if (pause === "import") await wait;
-    keys.set(connectionId as string, (credentials as { apiKey: string }).apiKey);
+    keys.set(pair(providerConfigKey, connectionId), (credentials as { apiKey: string }).apiKey);
     return {};
   });
-  nango.getCredentials.mockImplementation(async (_, id, opts) => {
-    const apiKey = keys.get(id);
+  nango.getCredentials.mockImplementation(async (provider, id, opts) => {
+    const apiKey = keys.get(pair(provider, id));
     if (pause === "readback" && opts?.forceRefresh) await wait;
     return { apiKey };
   });
+  if (pause === "clear") {
+    const clear = nango.clearConnectionRecords.getMockImplementation()!;
+    nango.clearConnectionRecords.mockImplementationOnce(async (key) => {
+      await wait;
+      return clear(key);
+    });
+  }
   if (pause === "pointer") {
     const write = nango.saveConnectionRecord.getMockImplementation()!;
     nango.saveConnectionRecord.mockImplementationOnce(async (key, record) => {
@@ -347,11 +357,11 @@ describe("changes to the shared Anthropic connection", () => {
     expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "legacy" } });
     await tick(5_000);
     expect(await result).toBe(warning);
-    expect(keys.get(CID)).toBe("old");
+    expect(keys.get(current)).toBe("old");
     if (mode === "late") {
       release();
       await tick();
-      expect(keys.has(CID)).toBe(false);
+      expect(keys.has(current)).toBe(false);
     }
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -367,20 +377,78 @@ describe("changes to the shared Anthropic connection", () => {
     expect(nango.ensureIntegration).not.toHaveBeenCalled();
     release();
     await replacement;
-    expect(keys.get(CID)).toBe("new");
+    expect(keys.get(current)).toBe("new");
     expect(await read()).toBe("new");
   });
 
-  it.each(["reject", "timeout"])("keeps local state on pointer clear %s", async (mode) => {
+  it("keeps local state when the pointer clear rejects", async () => {
     const { nango, store } = makeService();
-    if (mode === "reject") nango.clearConnectionRecords.mockRejectedValueOnce(new Error("old"));
-    else nango.clearConnectionRecords.mockReturnValueOnce(gate().wait);
+    nango.clearConnectionRecords.mockRejectedValueOnce(new Error("old"));
     const result = clearAnthropicAPISettings().catch((error: Error) => error.message);
-    await tick(5_000);
+    await tick();
     expect(nango.deleteConnection).not.toHaveBeenCalled();
     expect(await result).toBe("The Anthropic connection could not be removed. Try again.");
     expect(await read()).toBe("old");
     expect(store).toStrictEqual({ anthropic: { mcpMode: "native" }, anthropic_connection: { apiKey: "legacy" } });
+  });
+
+  it("keeps a replacement behind a pointer clear longer than five seconds", async () => {
+    const { keys, nango, store, release } = makeService("clear");
+    let settled = false;
+    const disconnect = clearAnthropicAPISettings().catch((error: Error) => error.message)
+      .finally(() => { settled = true; });
+    const replacement = save("new");
+    await tick(5_001);
+    expect(settled).toBe(false);
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
+    expect(nango.importConnection).not.toHaveBeenCalled();
+    expect(await read()).toBe("old");
+    expect(store).toStrictEqual({ anthropic: { mcpMode: "native" }, anthropic_connection: { apiKey: "legacy" } });
+    release();
+    expect(await disconnect).toBe(warning);
+    await replacement;
+    expect(nango.getPrimarySavedConnection("claude")).toMatchObject({ providerConfigKey: PCK, connectionId: CID });
+    expect(keys.get(current)).toBe("new");
+    expect(await read()).toBe("new");
+  });
+
+  it.each([false, true])("deletes only the saved and current pairs (first deletion fails: %s)", async (fails) => {
+    const saved = { providerConfigKey: "former", connectionId: "previous" };
+    const { keys, nango, release } = makeService("import", saved);
+    const unrelated = pair("former", CID);
+    keys.set(unrelated, "unrelated");
+    if (fails) nango.deleteConnection.mockRejectedValueOnce(new Error("failed"));
+    const pending = save("new").catch((error: Error) => error.message);
+    await tick(0);
+    const disconnect = clearAnthropicAPISettings().catch((error: Error) => error.message);
+    await tick(0);
+    release();
+    expect(await pending).toBe(removed);
+    expect(await disconnect).toBe(fails ? warning : undefined);
+    expect(nango.getPrimarySavedConnection("claude")).toBeNull();
+    expect(await read()).toBeUndefined();
+    expect(keys.has(current)).toBe(false);
+    expect(keys.get(pair("former", "previous"))).toBe(fails ? "old" : undefined);
+    expect(keys.get(unrelated)).toBe("unrelated");
+  });
+
+  it.each([false, true])("clears a restored pointer before deletion (second clear fails: %s)", async (fails) => {
+    const { keys, nango, release } = makeService("pointer");
+    const pending = save("new").catch((error: Error) => error.message);
+    await tick(0);
+    const disconnect = clearAnthropicAPISettings().catch((error: Error) => error.message);
+    await tick(0);
+    expect(nango.getPrimarySavedConnection("claude")).toBeNull();
+    if (fails) nango.clearConnectionRecords.mockRejectedValueOnce(new Error("failed"));
+    release();
+    expect(await disconnect).toBe(fails ? "The Anthropic connection could not be removed. Try again." : undefined);
+    expect(await pending).toBe(removed);
+    expect(nango.clearConnectionRecords).toHaveBeenCalledTimes(2);
+    expect(nango.deleteConnection).toHaveBeenCalledTimes(fails ? 0 : 1);
+    if (fails) expect(nango.getPrimarySavedConnection("claude")).toMatchObject({ providerConfigKey: PCK, connectionId: CID });
+    else expect(nango.getPrimarySavedConnection("claude")).toBeNull();
+    expect(keys.get(current)).toBe(fails ? "new" : undefined);
+    expect(await read()).toBe(fails ? "new" : undefined);
   });
 
   it("deletes the copy also when the settings cannot be cleared", async () => {
@@ -402,7 +470,7 @@ describe("changes to the shared Anthropic connection", () => {
     const committed = await second;
     expect(store.anthropic).toBe(committed);
     expect(nango.saveConnectionRecord).toHaveBeenCalledTimes(2);
-    expect(keys.get(CID)).toBe("second");
+    expect(keys.get(current)).toBe("second");
     expect(await read()).toBe("second");
   });
 
@@ -440,7 +508,7 @@ describe("changes to the shared Anthropic connection", () => {
     await tick();
     expect(await first).toBe(removed);
     expect(nango.ensureIntegration).toHaveBeenCalledTimes(1);
-    expect(keys.has(CID)).toBe(false);
+    expect(keys.has(current)).toBe(false);
   });
 
   it.each(["import", "readback", "pointer"])("disconnects during %s", async (phase) => {
@@ -459,7 +527,7 @@ describe("changes to the shared Anthropic connection", () => {
     expect(nango.importConnection).toHaveBeenCalledTimes(1);
     expect(nango.getPrimarySavedConnection("claude")).toBeNull();
     expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "legacy" } });
-    expect(keys.has(CID)).toBe(false);
+    expect(keys.has(current)).toBe(false);
     expect(await read()).toBeUndefined();
   });
 
@@ -469,7 +537,7 @@ describe("changes to the shared Anthropic connection", () => {
     nango.getCredentials.mockResolvedValueOnce({ apiKey: "wrong" });
     const rollback = expect(save("new")).rejects.toThrow(/verification failed/i);
     await tick();
-    expect(keys.get(CID)).toBe("new");
+    expect(keys.get(current)).toBe("new");
     expect(nango.getPrimarySavedConnection("claude")).toBeNull();
     expect(await read()).toBeUndefined();
 
@@ -483,7 +551,7 @@ describe("changes to the shared Anthropic connection", () => {
     expect(nango.ensureIntegration).toHaveBeenCalledTimes(1);
     release();
     await rollback;
-    expect(keys.has(CID)).toBe(false);
+    expect(keys.has(current)).toBe(false);
     expect(await read()).toBeUndefined();
     next.release();
     await replacement;

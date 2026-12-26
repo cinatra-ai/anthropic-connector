@@ -220,7 +220,6 @@ type Changes = {
   disconnects: number;
   // Failed clears must not cancel saves. Track the latest successful disconnect.
   removed: number;
-  clearing: Set<Promise<void>>;
 };
 
 function connectionChanges(): Changes {
@@ -229,7 +228,6 @@ function connectionChanges(): Changes {
     end: Promise.resolve(),
     disconnects: 0,
     removed: 0,
-    clearing: new Set<Promise<void>>(),
   };
 }
 
@@ -287,7 +285,6 @@ export async function saveAnthropicAPISettings(input: {
 }
 
 async function saveKey(trimmedInput: string, changes: Changes, started: number) {
-  while (changes.clearing.size) await Promise.allSettled(changes.clearing);
   if (changes.removed > started) throw new ConnectionChangeError(removedMessage);
 
   const deps = getAnthropicDeps();
@@ -333,7 +330,6 @@ async function saveKey(trimmedInput: string, changes: Changes, started: number) 
     );
   }
 
-  while (changes.clearing.size) await Promise.allSettled(changes.clearing);
   if (changes.removed > started) throw new ConnectionChangeError(removedMessage);
   await deps.nango.saveConnectionRecord(
     "claude",
@@ -341,11 +337,7 @@ async function saveKey(trimmedInput: string, changes: Changes, started: number) 
     { multiple: false },
   );
 
-  while (changes.clearing.size) await Promise.allSettled(changes.clearing);
-  if (changes.removed > started) {
-    await deps.nango.clearConnectionRecords("claude");
-    throw new ConnectionChangeError(removedMessage);
-  }
+  if (changes.removed > started) throw new ConnectionChangeError(removedMessage);
 
   const nextSettings: AnthropicAPISettings = {
     ...readSettings(),
@@ -356,8 +348,8 @@ async function saveKey(trimmedInput: string, changes: Changes, started: number) 
 }
 
 export async function clearAnthropicAPISettings() {
-  const deps = getAnthropicDeps();
-  const savedConnection = deps.nango.getPrimarySavedConnection("claude");
+  const { nango } = getAnthropicDeps();
+  const saved = nango.getPrimarySavedConnection("claude");
 
   const changes = connectionChanges();
   const number = ++changes.disconnects;
@@ -366,38 +358,50 @@ export async function clearAnthropicAPISettings() {
   const failure = "The Anthropic connection could not be removed. Try again.";
   const warning = "Anthropic is disconnected here. The copy of the key at the connection service may still exist.";
 
-  let settingsLeft = false;
+  let localFailed = false;
   async function clearLocal() {
-    await within(() => deps.nango.clearConnectionRecords("claude"), 5_000, failure);
+    try {
+      await nango.clearConnectionRecords("claude");
+    } catch {
+      throw new ConnectionChangeError(failure);
+    }
     changes.removed = Math.max(changes.removed, number);
     try {
       writeSettings({});
     } catch {
       // The copy is still deleted: a second try no longer knows its id.
-      settingsLeft = true;
+      localFailed = true;
     }
   }
 
   // Reserve the deletion before another save can get ahead of the local clear.
   const local = clearLocal();
-  changes.clearing.add(local);
   const deletion = local.then(async () => {
     await previous;
-    const { providerConfigKeys, connectionIds } = deps.nango;
-    // The pointer can name another connection than a save that was running.
-    for (const id of new Set([savedConnection?.connectionId ?? connectionIds.claude, connectionIds.claude])) {
-      await deps.nango.deleteConnection(savedConnection?.providerConfigKey ?? providerConfigKeys.claude, id);
+    // An earlier save may have finished writing its pointer after the local clear.
+    try {
+      if (nango.getPrimarySavedConnection("claude")) await nango.clearConnectionRecords("claude");
+    } catch {
+      localFailed = true;
+      return;
+    }
+
+    const provider = nango.providerConfigKeys.claude;
+    const id = nango.connectionIds.claude;
+    try {
+      if (saved && (saved.providerConfigKey !== provider || saved.connectionId !== id)) {
+        await nango.deleteConnection(saved.providerConfigKey, saved.connectionId);
+      }
+    } finally {
+      await nango.deleteConnection(provider, id);
     }
   });
   changes.end = Promise.allSettled([previous, deletion]).then(() => {});
 
-  try {
-    await local;
-  } finally {
-    changes.clearing.delete(local);
-  }
-  await within(() => deletion, Math.max(0, deadline - Date.now()), warning);
-  if (settingsLeft) throw new ConnectionChangeError(failure);
+  await local;
+  if (Date.now() >= deadline) throw new ConnectionChangeError(warning);
+  await within(() => deletion, deadline - Date.now(), warning);
+  if (localFailed) throw new ConnectionChangeError(failure);
 }
 
 // ---------------------------------------------------------------------------
