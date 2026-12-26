@@ -15,8 +15,6 @@
 // SAME slot. (Same reason as the SDK action-guard + apify/gemini/openai/tailscale
 // deps + the email-connector registry.)
 
-export type AnthropicConnectionRow = { apiKey?: string } | null;
-
 /**
  * Structural shape of the Nango connection-storage surface the anthropic connector
  * uses. Inlined (NOT imported from `@cinatra-ai/nango-connector`) so the connector
@@ -121,14 +119,6 @@ export interface AnthropicConnectorDeps {
   // connector_config (raw connectorId key)
   readConnectorConfigFromDatabase: <T>(connectorId: string, fallback: T) => T;
   writeConnectorConfigToDatabase: (connectorId: string, value: unknown) => void;
-  // Physically delete a connector-config row (backed by the host connector-config
-  // service's `delete` member). Used to purge the legacy `anthropic_connection`
-  // DB-fallback credential on clear/save so a cleared connection cannot keep
-  // resolving an old plaintext key. PHYSICAL remove, never a blank — a dead
-  // credential must be removed.
-  deleteConnectorConfigFromDatabase: (connectorId: string) => void;
-  // the anthropic connection row in the metadata store (DB fallback credential)
-  readAnthropicConnectionFromDatabase: () => AnthropicConnectionRow;
   // runtime mode flag
   isAppDevelopmentMode: () => boolean;
   /** Nango connection-storage surface (host-bound from the nango-connector extension). */

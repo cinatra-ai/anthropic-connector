@@ -54,7 +54,6 @@ function registeredHandler(actionId: string, guard: Guard): Handler {
     "@cinatra-ai/host:connector-config": port("config", {
       read: (_key: string, fallback: unknown) => fallback,
       write: () => {},
-      delete: () => {},
     }),
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "nango-system": port("nango", {
@@ -124,7 +123,7 @@ const WRITE_ACTIONS = [
     actionId: "clearConnection",
     submitted: "nothing",
     input: {},
-    writes: ["config.write", "config.delete", "nango.deleteNangoConnection"],
+    writes: ["config.write", "nango.deleteNangoConnection"],
   },
 ];
 
