@@ -33,7 +33,6 @@ const NEWER = [entry("claude-opus-9-1"), ...LISTED];
 
 type Settings = { defaultModel?: string; mcpMode?: string };
 
-let apiKey: string | undefined;
 /** The key in the connection service, or the error of asking for it. */
 let serviceKey: string | Error | undefined;
 /** The key that service keeps in its cache. */
@@ -122,15 +121,10 @@ async function startProcess() {
   const { register } = await import("../register");
   const actions: Record<string, (input: unknown) => Promise<unknown>> = {};
   const services: Record<string, unknown> = {
-    "@cinatra-ai/host:anthropic-connection": { readRowFromDatabase: () => (apiKey ? { apiKey } : null) },
     "@cinatra-ai/host:connector-config": {
       read: (_key: string, fallback: unknown) => ({ ...(fallback as object), ...settings }),
       write: (_key: string, value: Settings) => {
         settings = JSON.parse(JSON.stringify(value));
-      },
-      // The row of an older version, which holds a key.
-      delete: () => {
-        apiKey = undefined;
       },
     },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
@@ -176,8 +170,7 @@ async function startProcess() {
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["performance"] });
   vi.spyOn(console, "warn").mockImplementation(() => {});
-  apiKey = "made-up-key";
-  serviceKey = undefined;
+  serviceKey = "made-up-key";
   cachedServiceKey = undefined;
   importing = async (key) => {
     serviceKey = key;
@@ -316,7 +309,7 @@ describe("the default model of a connection without a chosen model", () => {
   it("leaves the key out of the log line about a failed read", async () => {
     listed = "unreadable";
     await defaultModel();
-    apiKey = "made-up-key\nsecond line";
+    cachedServiceKey = serviceKey = "made-up-key\nsecond line";
     await defaultModel();
     const lines = vi.mocked(console.warn).mock.calls.map((line) => line.join(" "));
     expect(lines).toHaveLength(2);
@@ -328,7 +321,7 @@ describe("the default model of a connection without a chosen model", () => {
     listed = NEWER;
     await defaultModel();
     listed = LISTED;
-    apiKey = "other-made-up-key";
+    cachedServiceKey = serviceKey = "other-made-up-key";
     expect(await defaultModel()).toBe("claude-opus-5-6");
     expect(listReads).toEqual(["made-up-key", "other-made-up-key"]);
   });
@@ -386,7 +379,7 @@ describe("the default model of a connection without a chosen model", () => {
   });
 
   it("is not asked for without a key", async () => {
-    apiKey = undefined;
+    serviceKey = undefined;
     expect(await createAdapter()).toBeNull();
     expect(listReads).toEqual([]);
   });
@@ -425,7 +418,7 @@ describe("a chosen model", () => {
   });
 
   it("or Latest is the value of the form, also without a key, and the list is not read for it", async () => {
-    apiKey = undefined;
+    serviceKey = undefined;
     expect(await uiAction("currentConfig")).toEqual({ defaultModel: "latest" });
     expect(await uiAction("listModels")).toEqual({ options: [] });
     // The first save sends that value, and the latest model stays the default.
@@ -495,7 +488,6 @@ describe("a chosen model", () => {
   });
 
   it("is checked with the key the calls use, and not made when that key is replaced meanwhile", async () => {
-    // The row of an older version holds another key than the connection service.
     serviceKey = "service-made-up-key";
     const { opened, open } = gate();
     listGate = opened;
@@ -556,7 +548,7 @@ describe("the probe of provider-side skills", () => {
     expect(reason).toContain("[API key]");
     expect(reason).not.toContain("made-up-key");
     settings.defaultModel = "claude-opus-4-7";
-    apiKey = "made-up-key\nsecond line";
+    cachedServiceKey = serviceKey = "made-up-key\nsecond line";
     const error = await probe().catch((e) => e);
     expect(error).toBeInstanceOf(Error);
     expect(inspect(error)).not.toMatch(/made-up-key|second line/);
@@ -1076,7 +1068,7 @@ describe("an error of the provider", () => {
       [name, "about a key that cannot be sent", "made-up-key\nsecond line"],
     ]),
   )("from %s %s does not show it, and neither does the server's log", async (name, _case, key) => {
-    apiKey = key;
+    serviceKey = key;
     settings.defaultModel = "claude-opus-4-7";
     listed = answer = () => json({ error: { message: "made-up-key is refused" } }, 400);
     const error = await exits[name]((await createAdapter())!);

@@ -2,12 +2,6 @@ import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getAnthropicDeps } from "./deps";
 import { DECLARED_DEFAULT_CLAUDE_MODEL } from "./model-rules";
 
-// The legacy connector-config row that older installs used as a plaintext
-// credential fallback (read via `readAnthropicConnectionFromDatabase`). Modern
-// saves vault the key in Nango and never write this row, but a stale value can
-// still shadow a "cleared" connection — so clear/save purge it physically.
-const ANTHROPIC_LEGACY_CONNECTION_ROW = "anthropic_connection";
-
 // Nango's `anthropic` provider template declares a REQUIRED `connection_config`
 // field `version` and interpolates it into the proxy header
 // `anthropic-version: ${connectionConfig.version}`. That header is also what its
@@ -65,7 +59,6 @@ export const CLAUDE_MODELS = [
 export type ClaudeModel = (typeof CLAUDE_MODELS)[number];
 
 export type AnthropicAPISettings = {
-  apiKey?: string;
   lastSavedAt?: string;
   defaultModel?: string;
   mcpMode?: "native" | "function-tools";
@@ -83,7 +76,11 @@ export const anthropicAPIConnectionPackage: HostRequiredPackageDefinition = {
 };
 
 function readSettings() {
-  return getAnthropicDeps().readConnectorConfigFromDatabase<AnthropicAPISettings>("anthropic", {});
+  // Keep stored API keys out of settings we write or return.
+  const { apiKey: _apiKey, ...settings } = getAnthropicDeps().readConnectorConfigFromDatabase<
+    AnthropicAPISettings & { apiKey?: unknown }
+  >("anthropic", {});
+  return settings;
 }
 
 function writeSettings(value: AnthropicAPISettings) {
@@ -94,7 +91,6 @@ export function getAnthropicAPISettings() {
   const settings = readSettings();
 
   return {
-    apiKey: settings.apiKey,
     lastSavedAt: settings.lastSavedAt,
   } satisfies AnthropicAPISettings;
 }
@@ -189,17 +185,6 @@ export async function getConfiguredAnthropicConnection(opts?: { forceRefresh?: b
     }
   }
 
-  // Fall back to database-stored connection
-  const dbConnection = deps.readAnthropicConnectionFromDatabase();
-  if (dbConnection?.apiKey) {
-    return {
-      apiKey: dbConnection.apiKey,
-      ...(storedDefaultModel ? { defaultModel: storedDefaultModel } : {}),
-      ...(storedMcpMode ? { mcpMode: storedMcpMode } : {}),
-      promptCachingEnabled: cachingEnabled,
-    };
-  }
-
   return null;
 }
 
@@ -209,7 +194,6 @@ export function isAnthropicConnectionReady(connection: { apiKey?: string } | nul
 
 export function getAnthropicAPIStatus() {
   const deps = getAnthropicDeps();
-  const settings = getAnthropicAPISettings();
   const savedConnection = deps.nango.getPrimarySavedConnection("claude");
 
   if (savedConnection) {
@@ -218,24 +202,6 @@ export function getAnthropicAPIStatus() {
       detail: savedConnection.displayName
         ? `Connected as ${savedConnection.displayName}.`
         : "Anthropic is configured.",
-    };
-  }
-
-  // Legacy DB-fallback credential: `getConfiguredAnthropicConnection` resolves
-  // it after the Nango pointer, so Claude calls actually work off this row.
-  // Report connected (checked before the local-unsynced "incomplete" branch)
-  // so status matches real behaviour.
-  if (deps.readAnthropicConnectionFromDatabase()?.apiKey) {
-    return {
-      status: "connected" as const,
-      detail: "Anthropic is configured.",
-    };
-  }
-
-  if (settings.apiKey) {
-    return {
-      status: "incomplete" as const,
-      detail: "Save the Anthropic API key to enable Claude-powered workflows.",
     };
   }
 
@@ -327,19 +293,8 @@ export async function saveAnthropicAPISettings(input: {
     { multiple: false },
   );
 
-  // The verified Nango pointer is now authoritative. Physically purge the
-  // legacy `anthropic_connection` DB-fallback row so a stale plaintext key can
-  // never shadow the vaulted credential on later reads.
-  deps.deleteConnectorConfigFromDatabase(ANTHROPIC_LEGACY_CONNECTION_ROW);
-
-  // Clear the local apiKey after the verified sync. Merge the FULL stored
-  // settings (defaultModel / mcpMode / promptCachingEnabled) instead of a bare
-  // `{apiKey, lastSavedAt}` so saving an API key cannot erase the configured
-  // Claude model, MCP mode, or prompt-caching preferences.
-  const persisted = readSettings();
   const nextSettings: AnthropicAPISettings = {
-    ...persisted,
-    apiKey: undefined,
+    ...readSettings(),
     lastSavedAt: new Date().toISOString(),
   };
   writeSettings(nextSettings);
@@ -350,11 +305,8 @@ export async function clearAnthropicAPISettings() {
   const deps = getAnthropicDeps();
   const savedConnection = deps.nango.getPrimarySavedConnection("claude");
 
-  // Purge the local + legacy DB credential FIRST, synchronously, so a later
-  // Nango deletion error cannot skip the physical legacy-row purge and leave a
-  // stale plaintext key still resolving after "clear".
+  // First, so that a failed deletion below still ends the settings.
   writeSettings({});
-  deps.deleteConnectorConfigFromDatabase(ANTHROPIC_LEGACY_CONNECTION_ROW);
 
   await deps.nango.deleteConnection(
     savedConnection?.providerConfigKey ?? deps.nango.providerConfigKeys.claude,

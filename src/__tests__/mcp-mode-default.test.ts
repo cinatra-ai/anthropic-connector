@@ -20,21 +20,19 @@ import {
   type AnthropicConnectorDeps,
 } from "../deps";
 
-function makeDeps(settings: Record<string, unknown>) {
-  const store: Record<string, unknown> = { anthropic: settings, anthropic_connection: null };
+function makeDeps(settings: Record<string, unknown>, connected = true) {
+  const store: Record<string, unknown> = { anthropic: settings };
   const deps = {
     readConnectorConfigFromDatabase: <T>(connectorId: string, fallback: T): T =>
       (connectorId in store ? (store[connectorId] as T) : fallback) ?? fallback,
     writeConnectorConfigToDatabase: vi.fn((connectorId: string, value: unknown) => {
       store[connectorId] = value;
     }),
-    deleteConnectorConfigFromDatabase: vi.fn(),
-    readAnthropicConnectionFromDatabase: vi.fn(() => ({ apiKey: "sk-ant-test" })),
     isAppDevelopmentMode: vi.fn(() => false),
     nango: {
-      isConfigured: vi.fn(() => false),
-      getPrimarySavedConnection: vi.fn(() => null),
-      getCredentials: vi.fn(async () => null),
+      isConfigured: vi.fn(() => true),
+      getPrimarySavedConnection: vi.fn(() => connected ? { providerConfigKey: "p", connectionId: "c" } : null),
+      getCredentials: vi.fn(async () => ({ apiKey: "fake" })),
       providerConfigKeys: { claude: "cinatra-claude" },
       connectionIds: { claude: "workspace" },
     },
@@ -53,6 +51,11 @@ afterEach(() => {
 });
 
 describe("getMcpMode — the unset default matches the adapter's effective default", () => {
+  it("a saved mode alone does not give the adapter a connection", async () => {
+    makeDeps({ mcpMode: "native" }, false);
+    await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
+  });
+
   it("reports 'native' when nothing is stored (was 'function-tools' — the readiness/dispatch split)", () => {
     makeDeps({});
     expect(getMcpMode()).toBe("native");

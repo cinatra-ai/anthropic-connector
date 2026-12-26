@@ -5,19 +5,6 @@
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
-vi.mock("../index", () => ({
-  getConfiguredAnthropicConnection: vi.fn(async () => null),
-  getDefaultClaudeModel: vi.fn(() => "claude-x"),
-  saveDefaultClaudeModel: vi.fn(),
-  getPersistedDefaultClaudeModel: vi.fn(() => undefined),
-  saveAnthropicAPISettings: vi.fn(async () => ({})),
-  clearAnthropicAPISettings: vi.fn(async () => ({})),
-  getAnthropicAPIStatus: vi.fn(() => ({ status: "not_connected", detail: "" })),
-  getAnthropicSkillSyncCapabilityReady: vi.fn(() => false),
-  saveAnthropicSkillSyncEnabled: vi.fn(async () => ({ ok: false, reason: "unavailable" })),
-  CLAUDE_MODELS: ["claude-x"],
-}));
-
 import { register } from "../register";
 import {
   getAnthropicDeps,
@@ -37,7 +24,9 @@ function activateWithServices(impls: Record<string, unknown>) {
   // deps-binding test exercises a complete ctx. (Named-action behavior is
   // asserted in register-ui-actions.test.ts.)
   const uiActions: Array<{ id: string; handler: (input: unknown) => Promise<unknown> }> = [];
+  const capture = vi.fn();
   const ctx = {
+    logger: { capture },
     capabilities: {
       registerProvider: (capability: string, provider: unknown) => {
         registered.push({ capability, provider });
@@ -53,7 +42,15 @@ function activateWithServices(impls: Record<string, unknown>) {
     },
   } as never;
   register(ctx);
-  return { registered, resolveProviders, uiActions };
+  const provider = registered.find((r) => r.capability === "llm-provider-surface")!.provider as {
+    impl: {
+      getConfiguredAPIKey(): Promise<string | null>;
+      getLoggingSettings(): { enabled: boolean };
+      saveLoggingSettings(enabled: boolean): Promise<void>;
+      writeLogFile(entry: { label: string; kind: "request"; body: unknown }): Promise<void>;
+    };
+  };
+  return { registered, resolveProviders, uiActions, capture, surface: provider.impl };
 }
 
 beforeEach(() => {
@@ -98,11 +95,50 @@ describe("register(ctx) — transport-DI deps binding (Stage 3)", () => {
     expect(getAnthropicDeps().nango.providerConfigKeys.claude).toBe("cinatra-claude");
   });
 
+  it("answers no key without a saved connection or a host connection service", async () => {
+    const { surface } = activateWithServices({
+      "@cinatra-ai/host:connector-config": { read: () => ({}) },
+      "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
+      "nango-system": {
+        isNangoConfigured: () => true,
+        getPrimarySavedNangoConnection: () => null,
+      },
+    });
+    await expect(surface.getConfiguredAPIKey()).resolves.toBeNull();
+  });
+
+  it("applies the logging switch to the next entry and reports the saved setting", async () => {
+    const rows = new Map<string, unknown>();
+    const { surface, capture } = activateWithServices({
+      "@cinatra-ai/host:connector-config": {
+        read: (key: string, fallback: unknown) => rows.get(key) ?? fallback,
+        write: (key: string, value: unknown) => rows.set(key, value),
+      },
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const entry = { label: "test", kind: "request" as const, body: {} };
+    try {
+      expect(surface.getLoggingSettings().enabled).toBe(true);
+      await surface.saveLoggingSettings(false);
+      await surface.writeLogFile(entry);
+      expect(capture).not.toHaveBeenCalled();
+      expect(rows.get("anthropic-logging")).toEqual({ enabled: false });
+      expect(surface.getLoggingSettings().enabled).toBe(false);
+      expect(warn).not.toHaveBeenCalled();
+
+      await surface.saveLoggingSettings(true);
+      await surface.writeLogFile(entry);
+      expect(capture).toHaveBeenCalledOnce();
+      expect(rows.get("anthropic-logging")).toEqual({ enabled: true });
+      expect(surface.getLoggingSettings().enabled).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/full request and response bodies.*local log file/i));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("fails LOUD (descriptive) on a missing host service at call time", () => {
     activateWithServices({});
-    expect(() => getAnthropicDeps().readAnthropicConnectionFromDatabase()).toThrow(
-      /host service "@cinatra-ai\/host:anthropic-connection" is not registered/,
-    );
     expect(() => getAnthropicDeps().nango.isConfigured()).toThrow(/nango-system/);
   });
 
