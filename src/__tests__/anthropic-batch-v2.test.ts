@@ -149,9 +149,7 @@ describe("toAnthropicBatchRequest — neutral descriptor → inline native reque
     });
   });
 
-  it("emits the ALREADY-SANITIZED schema VERBATIM into output_config.format", () => {
-    // Core sanitizes at the seam; the connector must neither re-sanitize nor
-    // reshape. Same reference in ⇒ same reference out.
+  it("puts a schema that needs no change into output_config.format as it is", () => {
     const outputSchema = {
       type: "object",
       properties: { answer: { type: "string" } },

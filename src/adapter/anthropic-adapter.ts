@@ -50,6 +50,7 @@ import {
   toNeutralBatchStatus,
   toNeutralOutcome,
 } from "./anthropic-batch-v2";
+import { acceptedOutputSchema } from "./output-schema";
 import {
   BatchNotSupportedError,
   BatchResultsNotReadyError,
@@ -464,7 +465,7 @@ function modelSettings(
   const outputConfig = {
     ...(effort ? { effort } : {}),
     ...(input.outputSchema
-      ? { format: { type: "json_schema" as const, schema: input.outputSchema } }
+      ? { format: { type: "json_schema" as const, schema: acceptedOutputSchema(input.outputSchema) } }
       : {}),
   };
   return {
