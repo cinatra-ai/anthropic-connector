@@ -211,6 +211,46 @@ export function getAnthropicAPIStatus() {
   };
 }
 
+/** An outcome told in our own words: the page can show its text. */
+export class ConnectionChangeError extends Error {}
+
+const changesKey = Symbol.for("@cinatra-ai/anthropic-connector:connection-changes");
+type Changes = {
+  end: Promise<void>;
+  disconnects: number;
+  // Failed clears must not cancel saves. Track the latest successful disconnect.
+  removed: number;
+  clearing: Set<Promise<void>>;
+};
+
+function connectionChanges(): Changes {
+  const shared = globalThis as typeof globalThis & { [changesKey]?: Changes };
+  return shared[changesKey] ??= {
+    end: Promise.resolve(),
+    disconnects: 0,
+    removed: 0,
+    clearing: new Set<Promise<void>>(),
+  };
+}
+
+async function within(work: () => Promise<unknown>, ms: number, message: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(reject, ms);
+      }),
+    ]);
+  } catch {
+    throw new ConnectionChangeError(message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const removedMessage = "The Anthropic connection was removed meanwhile. Nothing was saved.";
+
 export async function saveAnthropicAPISettings(input: {
   apiKey?: string;
 }) {
@@ -232,6 +272,25 @@ export async function saveAnthropicAPISettings(input: {
     throw new Error("Configure the connection service first so Anthropic API requests can authenticate.");
   }
 
+  const changes = connectionChanges();
+  const started = changes.disconnects;
+  const previous = changes.end;
+  const save = within(
+    () => previous,
+    30_000,
+    "Another change to the Anthropic connection is still running. Nothing was changed. Try again.",
+  ).then(() => saveKey(trimmedInput, changes, started));
+
+  // A timed-out waiter must neither run later nor release its predecessor.
+  changes.end = Promise.allSettled([previous, save]).then(() => {});
+  return save;
+}
+
+async function saveKey(trimmedInput: string, changes: Changes, started: number) {
+  while (changes.clearing.size) await Promise.allSettled(changes.clearing);
+  if (changes.removed > started) throw new ConnectionChangeError(removedMessage);
+
+  const deps = getAnthropicDeps();
   const providerConfigKey = deps.nango.providerConfigKeys.claude;
   const connectionId = deps.nango.connectionIds.claude;
 
@@ -241,21 +300,7 @@ export async function saveAnthropicAPISettings(input: {
     displayName: "Cinatra Anthropic",
   });
 
-  // Readback-safe order (mirrors gemini/apify):
-  //   1. import WITHOUT `connectorKey` so the cinatra-side pointer is NOT
-  //      auto-written before verification.
-  //   2. forceRefresh readback + extract + compare against the trimmed input.
-  //      Any failure here — a value MISMATCH or a read ERROR — is treated as
-  //      unverified.
-  //   3. On failure, ROLL BACK fail-closed: the import already MUTATED the
-  //      credential at the deterministic (providerConfigKey, connectionId), so a
-  //      pre-existing saved pointer (a key rotation) would otherwise keep that
-  //      unverified credential reachable through the pointer-gated read. Attempt
-  //      BOTH cleanups regardless of each other's outcome (allSettled) —
-  //      deleting the connection OR dropping the pointer each makes the
-  //      credential unreachable, so one rejecting must not skip the other — then
-  //      ALWAYS throw a generic error (no token in the message); never proceed.
-  //   4. ONLY on a verified match save the pointer with `{ multiple: false }`.
+  // Omit connectorKey so import cannot publish the pointer before verification.
   await deps.nango.importConnection({
     providerConfigKey,
     connectionId,
@@ -267,6 +312,7 @@ export async function saveAnthropicAPISettings(input: {
     connectionConfig: { version: ANTHROPIC_NANGO_API_VERSION },
   });
 
+  if (changes.removed > started) throw new ConnectionChangeError(removedMessage);
   let readbackKey: string | null = null;
   try {
     const readback = await deps.nango.getCredentials(providerConfigKey, connectionId, {
@@ -279,19 +325,27 @@ export async function saveAnthropicAPISettings(input: {
 
   if (readbackKey !== trimmedInput) {
     await Promise.allSettled([
-      deps.nango.deleteConnection(providerConfigKey, connectionId),
-      deps.nango.clearConnectionRecords("claude"),
+      Promise.resolve().then(() => deps.nango.deleteConnection(providerConfigKey, connectionId)),
+      Promise.resolve().then(() => deps.nango.clearConnectionRecords("claude")),
     ]);
     throw new Error(
       "Nango credential verification failed: the readback value did not match the saved credential.",
     );
   }
 
+  while (changes.clearing.size) await Promise.allSettled(changes.clearing);
+  if (changes.removed > started) throw new ConnectionChangeError(removedMessage);
   await deps.nango.saveConnectionRecord(
     "claude",
     { connectionId, providerConfigKey, metadata: {} },
     { multiple: false },
   );
+
+  while (changes.clearing.size) await Promise.allSettled(changes.clearing);
+  if (changes.removed > started) {
+    await deps.nango.clearConnectionRecords("claude");
+    throw new ConnectionChangeError(removedMessage);
+  }
 
   const nextSettings: AnthropicAPISettings = {
     ...readSettings(),
@@ -305,14 +359,45 @@ export async function clearAnthropicAPISettings() {
   const deps = getAnthropicDeps();
   const savedConnection = deps.nango.getPrimarySavedConnection("claude");
 
-  // First, so that a failed deletion below still ends the settings.
-  writeSettings({});
+  const changes = connectionChanges();
+  const number = ++changes.disconnects;
+  const previous = changes.end;
+  const deadline = Date.now() + 5_000;
+  const failure = "The Anthropic connection could not be removed. Try again.";
+  const warning = "Anthropic is disconnected here. The copy of the key at the connection service may still exist.";
 
-  await deps.nango.deleteConnection(
-    savedConnection?.providerConfigKey ?? deps.nango.providerConfigKeys.claude,
-    savedConnection?.connectionId ?? deps.nango.connectionIds.claude,
-  );
-  await deps.nango.clearConnectionRecords("claude");
+  let settingsLeft = false;
+  async function clearLocal() {
+    await within(() => deps.nango.clearConnectionRecords("claude"), 5_000, failure);
+    changes.removed = Math.max(changes.removed, number);
+    try {
+      writeSettings({});
+    } catch {
+      // The copy is still deleted: a second try no longer knows its id.
+      settingsLeft = true;
+    }
+  }
+
+  // Reserve the deletion before another save can get ahead of the local clear.
+  const local = clearLocal();
+  changes.clearing.add(local);
+  const deletion = local.then(async () => {
+    await previous;
+    const { providerConfigKeys, connectionIds } = deps.nango;
+    // The pointer can name another connection than a save that was running.
+    for (const id of new Set([savedConnection?.connectionId ?? connectionIds.claude, connectionIds.claude])) {
+      await deps.nango.deleteConnection(savedConnection?.providerConfigKey ?? providerConfigKeys.claude, id);
+    }
+  });
+  changes.end = Promise.allSettled([previous, deletion]).then(() => {});
+
+  try {
+    await local;
+  } finally {
+    changes.clearing.delete(local);
+  }
+  await within(() => deletion, Math.max(0, deadline - Date.now()), warning);
+  if (settingsLeft) throw new ConnectionChangeError(failure);
 }
 
 // ---------------------------------------------------------------------------

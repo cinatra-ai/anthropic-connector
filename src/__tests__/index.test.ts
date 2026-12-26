@@ -32,7 +32,7 @@ function makeDeps(opts: {
   credentials?: unknown; // what getCredentials returns (readback + read)
   dbRow?: { apiKey?: string } | null; // legacy anthropic_connection fallback row
   settings?: Record<string, unknown>; // the connector_config "anthropic" row
-  deleteConnectionImpl?: () => Promise<unknown>;
+  deleteConnectionImpl?: (provider: string, id: string) => Promise<unknown>;
   // cinatra-ai/cinatra#1104 (S3a, in progress). Omit for a default WORKING fake
   // (persisted false); pass `null` to simulate a host that predates #1104 (the
   // fail-graceful path every Skills-tab function must degrade through).
@@ -77,9 +77,6 @@ function makeDeps(opts: {
       (connectorId in store ? (store[connectorId] as T) : fallback) ?? fallback,
     writeConnectorConfigToDatabase: vi.fn((connectorId: string, value: unknown) => {
       store[connectorId] = value;
-    }),
-    deleteConnectorConfigFromDatabase: vi.fn((connectorId: string) => {
-      delete store[connectorId];
     }),
     readAnthropicConnectionFromDatabase: vi.fn(
       () => (store.anthropic_connection ?? null) as { apiKey?: string } | null,
@@ -285,19 +282,212 @@ describe("clearAnthropicAPISettings — full disconnect (finding 2)", () => {
     // After clear, nothing resolves the credential anymore.
     await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
   });
+});
 
-  it("clears only its own settings even when the Nango deletion fails", async () => {
-    const { store } = makeDeps({
-      configured: true,
-      savedConnection: { providerConfigKey: PCK, connectionId: CID },
-      settings: { mcpMode: "native" },
-      dbRow: { apiKey: "sk-legacy" },
-      deleteConnectionImpl: async () => {
-        throw new Error("nango down");
-      },
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  return { wait, release };
+}
+
+function makeService(pause?: string) {
+  const { wait, release } = gate();
+  const keys = new Map([[CID, "old"]]);
+  const { nango, store } = makeDeps({
+    savedConnection: { providerConfigKey: PCK, connectionId: CID },
+    settings: { mcpMode: "native" },
+    dbRow: { apiKey: "legacy" },
+    deleteConnectionImpl: async (_, id) => {
+      if (pause === "delete") await wait;
+      keys.delete(id);
+    },
+  });
+  nango.importConnection.mockImplementation(async ({ connectionId, credentials }) => {
+    if (pause === "import") await wait;
+    keys.set(connectionId as string, (credentials as { apiKey: string }).apiKey);
+    return {};
+  });
+  nango.getCredentials.mockImplementation(async (_, id, opts) => {
+    const apiKey = keys.get(id);
+    if (pause === "readback" && opts?.forceRefresh) await wait;
+    return { apiKey };
+  });
+  if (pause === "pointer") {
+    const write = nango.saveConnectionRecord.getMockImplementation()!;
+    nango.saveConnectionRecord.mockImplementationOnce(async (key, record) => {
+      await wait;
+      return write(key, record);
     });
-    await expect(clearAnthropicAPISettings()).rejects.toThrow(/nango down/);
-    expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "sk-legacy" } });
+  }
+  return { keys, nango, store, release };
+}
+
+describe("changes to the shared Anthropic connection", () => {
+  const warning = "Anthropic is disconnected here. The copy of the key at the connection service may still exist.";
+  const removed = "The Anthropic connection was removed meanwhile. Nothing was saved.";
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  const save = (apiKey: string) => saveAnthropicAPISettings({ apiKey });
+  const read = async () => (await getConfiguredAnthropicConnection())?.apiKey;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Reflect.deleteProperty(globalThis, Symbol.for("@cinatra-ai/anthropic-connector:connection-changes"));
+  });
+
+  it.each(["late", "rejected", "pending"])("disconnects locally when deletion is %s", async (mode) => {
+    const { keys, nango, store, release } = makeService("delete");
+    if (mode === "rejected") nango.deleteConnection.mockRejectedValueOnce(new Error("service quoted old"));
+    const result = clearAnthropicAPISettings().catch((error: Error) => error.message);
+    await tick();
+    expect(await read()).toBeUndefined();
+    expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "legacy" } });
+    await tick(5_000);
+    expect(await result).toBe(warning);
+    expect(keys.get(CID)).toBe("old");
+    if (mode === "late") {
+      release();
+      await tick();
+      expect(keys.has(CID)).toBe(false);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("waits for a late deletion before saving a replacement", async () => {
+    const { keys, nango, release } = makeService("delete");
+    const result = clearAnthropicAPISettings().catch((error: Error) => error.message);
+    await tick(5_000);
+    expect(await read()).toBeUndefined();
+    expect(await result).toBe(warning);
+    const replacement = save("new");
+    await tick();
+    expect(nango.ensureIntegration).not.toHaveBeenCalled();
+    release();
+    await replacement;
+    expect(keys.get(CID)).toBe("new");
+    expect(await read()).toBe("new");
+  });
+
+  it.each(["reject", "timeout"])("keeps local state on pointer clear %s", async (mode) => {
+    const { nango, store } = makeService();
+    if (mode === "reject") nango.clearConnectionRecords.mockRejectedValueOnce(new Error("old"));
+    else nango.clearConnectionRecords.mockReturnValueOnce(gate().wait);
+    const result = clearAnthropicAPISettings().catch((error: Error) => error.message);
+    await tick(5_000);
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
+    expect(await result).toBe("The Anthropic connection could not be removed. Try again.");
+    expect(await read()).toBe("old");
+    expect(store).toStrictEqual({ anthropic: { mcpMode: "native" }, anthropic_connection: { apiKey: "legacy" } });
+  });
+
+  it("deletes the copy also when the settings cannot be cleared", async () => {
+    const { keys, store } = makeService();
+    Object.freeze(store);
+    await expect(clearAnthropicAPISettings()).rejects.toThrow("The Anthropic connection could not be removed. Try again.");
+    expect(keys.size).toBe(0);
+    expect(await read()).toBeUndefined();
+  });
+
+  it("commits two concurrent saves in order", async () => {
+    const { keys, nango, store, release } = makeService("import");
+    const first = save("first");
+    const second = save("second");
+    await tick();
+    expect(nango.ensureIntegration).toHaveBeenCalledTimes(1);
+    release();
+    await first;
+    const committed = await second;
+    expect(store.anthropic).toBe(committed);
+    expect(nango.saveConnectionRecord).toHaveBeenCalledTimes(2);
+    expect(keys.get(CID)).toBe("second");
+    expect(await read()).toBe("second");
+  });
+
+  it("never runs an expired save when the earlier import finally finishes", async () => {
+    const { nango, release } = makeService("import");
+    const first = save("first");
+    const second = save("expired").catch((error: Error) => error.message);
+    await tick(29_999);
+    expect(nango.importConnection).toHaveBeenCalledTimes(1);
+    await tick(1);
+    expect(await second).toBe("Another change to the Anthropic connection is still running. Nothing was changed. Try again.");
+    release();
+    await first;
+    await tick();
+    expect(nango.ensureIntegration).toHaveBeenCalledTimes(1);
+    expect(await read()).toBe("first");
+  });
+
+  it("expires a waiting save without releasing a stuck import or blocking local disconnect", async () => {
+    const { nango, keys, release } = makeService("import");
+    const first = save("first").catch((error: Error) => error.message);
+    await tick();
+    await save("  ");
+    const second = save("second").catch((error: Error) => error.message);
+    await tick(30_000);
+    expect(nango.importConnection).toHaveBeenCalledTimes(1);
+    expect(await second).toBe("Another change to the Anthropic connection is still running. Nothing was changed. Try again.");
+    const disconnect = clearAnthropicAPISettings().catch((error: Error) => error.message);
+    await tick();
+    expect(await read()).toBeUndefined();
+    await tick(5_000);
+    expect(await disconnect).toBe(warning);
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
+    release();
+    await tick();
+    expect(await first).toBe(removed);
+    expect(nango.ensureIntegration).toHaveBeenCalledTimes(1);
+    expect(keys.has(CID)).toBe(false);
+  });
+
+  it.each(["import", "readback", "pointer"])("disconnects during %s", async (phase) => {
+    const { nango, keys, store, release } = makeService(phase);
+    const first = save("new").catch((error: Error) => error.message);
+    await tick();
+    const waiting = save("waiting").catch((error: Error) => error.message);
+    const disconnect = clearAnthropicAPISettings();
+    await tick();
+    expect(await read()).toBeUndefined();
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
+    release();
+    await disconnect;
+    expect(await first).toBe(removed);
+    expect(await waiting).toBe(removed);
+    expect(nango.importConnection).toHaveBeenCalledTimes(1);
+    expect(nango.getPrimarySavedConnection("claude")).toBeNull();
+    expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "legacy" } });
+    expect(keys.has(CID)).toBe(false);
+    expect(await read()).toBeUndefined();
+  });
+
+  it("removes the replaced key and pointer on a readback mismatch", async () => {
+    const { nango, keys, release } = makeService("delete");
+    expect(await read()).toBe("old");
+    nango.getCredentials.mockResolvedValueOnce({ apiKey: "wrong" });
+    const rollback = expect(save("new")).rejects.toThrow(/verification failed/i);
+    await tick();
+    expect(keys.get(CID)).toBe("new");
+    expect(nango.getPrimarySavedConnection("claude")).toBeNull();
+    expect(await read()).toBeUndefined();
+
+    const next = gate();
+    nango.ensureIntegration.mockImplementationOnce(async () => {
+      await next.wait;
+      return {};
+    });
+    const replacement = save("replacement");
+    await tick();
+    expect(nango.ensureIntegration).toHaveBeenCalledTimes(1);
+    release();
+    await rollback;
+    expect(keys.has(CID)).toBe(false);
+    expect(await read()).toBeUndefined();
+    next.release();
+    await replacement;
+    expect(await read()).toBe("replacement");
   });
 });
 

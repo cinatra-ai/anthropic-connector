@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Hoisted so the mocks exist before vi.mock's hoisted factory runs (a plain
 // top-level const is initialized AFTER the hoisted mock factory).
 const mocks = vi.hoisted(() => ({
+  ConnectionChangeError: class extends Error {},
   saveAnthropicAPISettings: vi.fn(async () => ({})),
   clearAnthropicAPISettings: vi.fn(async () => ({})),
   saveDefaultClaudeModel: vi.fn(),
@@ -23,6 +24,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../index", () => ({
+  ConnectionChangeError: mocks.ConnectionChangeError,
   getConfiguredAnthropicConnection: vi.fn(async () => null),
   getDefaultClaudeModel: vi.fn(() => "claude-sonnet-4-6"),
   saveDefaultClaudeModel: mocks.saveDefaultClaudeModel,
@@ -205,6 +207,22 @@ describe("anthropic-connector register(ctx) — schema-config named actions", ()
     expect(require).toHaveBeenCalledWith("@cinatra-ai/anthropic-connector", "manage");
     expect(mocks.clearAnthropicAPISettings).toHaveBeenCalledOnce();
     expect(r).toEqual({ banner: "cleared" });
+  });
+
+  it.each([
+    ["clearConnection", mocks.clearAnthropicAPISettings],
+    ["saveConnection", mocks.saveAnthropicAPISettings],
+  ] as const)("%s shows our own words and keeps another error an error", async (id, work) => {
+    const guarded = makeCtx({ "@cinatra-ai/host:extension-action-guard": { require: async () => {} } });
+    register(guarded.ctx);
+    const { handler } = actionById(guarded.uiActions, id);
+    work.mockRejectedValueOnce(new mocks.ConnectionChangeError("Our words."));
+    await expect(handler({ apiKey: "sk-test" }).catch(() => "thrown")).resolves.toEqual({
+      banner: "error",
+      message: "Our words.",
+    });
+    work.mockRejectedValueOnce(new Error("other"));
+    await expect(handler({ apiKey: "sk-test" })).rejects.toThrow("other");
   });
 
   // ---- Skills tab (cinatra-ai/cinatra#44) ----

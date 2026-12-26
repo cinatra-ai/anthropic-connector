@@ -37,6 +37,7 @@ import {
   getPersistedDefaultClaudeModel,
   saveAnthropicAPISettings,
   clearAnthropicAPISettings,
+  ConnectionChangeError,
   getAnthropicAPIStatus,
   getAnthropicSkillSyncCapabilityReady,
   saveAnthropicSkillSyncEnabled,
@@ -64,6 +65,12 @@ import {
 import { createAnthropicProviderAdapter } from "./adapter/anthropic-adapter";
 
 const PACKAGE_NAME = "@cinatra-ai/anthropic-connector";
+
+/** An outcome in our own words becomes the error notice; another error stays one. */
+const told = (error: unknown) => {
+  if (!(error instanceof ConnectionChangeError)) throw error;
+  return { banner: "error", message: error.message };
+};
 
 // Local STRUCTURAL shapes of the per-concern host services this connector
 // adapts into its deps slot (ids inlined; the graph stays SDK-type-only; the
@@ -397,10 +404,12 @@ export function register(ctx: ExtensionHostContext): void {
         input && typeof input === "object" ? (input as Record<string, unknown>) : {};
       const apiKey = typeof fields.apiKey === "string" ? fields.apiKey.trim() : "";
       if (apiKey) {
-        await saveAnthropicAPISettings({ apiKey }).catch((error) => {
+        const refusal = await saveAnthropicAPISettings({ apiKey }).then(() => null, (error) => {
+          if (error instanceof ConnectionChangeError) return told(error);
           // The text of the service that keeps the key can quote it.
           throw withoutKey(error, apiKey);
         });
+        if (refusal) return refusal;
       }
       const model = typeof fields.defaultModel === "string" ? fields.defaultModel : "";
       if (model === LATEST_MODEL_OPTION) {
@@ -428,10 +437,9 @@ export function register(ctx: ExtensionHostContext): void {
   // credential + cinatra-side pointer rows).
   ctx.ui.registerAction({
     id: "clearConnection",
-    handler: async (): Promise<{ banner: string }> => {
+    handler: async (): Promise<{ banner: string; message?: string }> => {
       await requireManage();
-      await clearAnthropicAPISettings();
-      return { banner: "cleared" };
+      return clearAnthropicAPISettings().then(() => ({ banner: "cleared" }), told);
     },
   });
 
