@@ -5,6 +5,7 @@ All notable changes to this connector are documented here. The format follows
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
+- Fixed: Disconnecting Anthropic stops local reads immediately and warns if the service may still hold the key. A late deletion can no longer erase a newer key.
 - Changed: For calls and batches, the connector moves limits Anthropic refuses into descriptions, moving whole rules or relaxing `oneOf` where needed to keep every valid answer. If the schema uses unsupported references, identifiers, anchors or unevaluated keywords, exceeds 64 levels or 10,000 schema visits, or cannot be read, the connector sends it unchanged and Anthropic reports its own error if it refuses the schema.
 - Changed: a connection without a chosen model uses the newest model of the Opus line in Anthropic's own model list (no preview or dated variant), also in development mode. Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer for the same key in this process stays, and without one the declared default, now `claude-opus-5-6`. A saved model stays a choice.
 - Changed: a call is sent with the effort its caller names, else `medium`. A model that takes no effort gets none.
