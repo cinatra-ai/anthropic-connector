@@ -417,6 +417,29 @@ function translateTools(tools: LlmTool[]): ToolUnion[] {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+function mcpArguments(inputJson: string, input: unknown): Record<string, unknown> {
+  if (inputJson) {
+    try {
+      const parsed = JSON.parse(inputJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      // Fall back to the start block.
+    }
+  }
+  return input && typeof input === "object" && !Array.isArray(input)
+    ? (input as Record<string, unknown>)
+    : {};
+}
+
+function mcpResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n");
+}
+
 function truncateResult(result: string): string {
   return result.length > MAX_TOOL_RESULT_CHARS
     ? result.slice(0, MAX_TOOL_RESULT_CHARS) + "\n...[truncated]"
@@ -1151,6 +1174,15 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       const gaToolDefs = baseToolDefs;
       const betaToolDefs = [...(baseToolDefs ?? []), ...streamMcpToolsetEntries];
 
+      // A server-side result can arrive in a later step.
+      const pendingMcpCalls = new Map<string, {
+        name: string;
+        serverLabel: string;
+        input: unknown;
+        inputJson: string;
+      }>();
+      const reportedMcpIds = new Set<string>();
+
       for (let step = 0; step < maxSteps; step++) {
         input.onStepStart(step + 1);
 
@@ -1195,21 +1227,45 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           name: string;
           inputJson: string;
         }> = [];
-        let currentToolIndex = -1;
+        let currentTool: { inputJson: string } | undefined;
         let finalMessage: Awaited<ReturnType<typeof stream.finalMessage>>;
 
         try {
           for await (const event of stream as AsyncIterable<RawMessageStreamEvent>) {
             switch (event.type) {
               case "content_block_start": {
-                const block = event.content_block as { type: string; id?: string; name?: string };
+                currentTool = undefined;
+                const block = event.content_block as {
+                  type: string;
+                  id?: string;
+                  name?: string;
+                  server_name?: string;
+                  input?: unknown;
+                  tool_use_id?: string;
+                  content?: unknown;
+                };
                 if (block.type === "tool_use" && block.id) {
-                  currentToolIndex = pendingToolUses.length;
-                  pendingToolUses.push({
-                    id: block.id,
+                  const tool = { id: block.id, name: block.name ?? "", inputJson: "" };
+                  pendingToolUses.push(tool);
+                  currentTool = tool;
+                } else if (block.type === "mcp_tool_use" && block.id && !reportedMcpIds.has(block.id)) {
+                  const call = {
                     name: block.name ?? "",
+                    serverLabel: block.server_name ?? "",
+                    input: block.input,
                     inputJson: "",
-                  });
+                  };
+                  pendingMcpCalls.set(block.id, call);
+                  currentTool = call;
+                } else if (block.type === "mcp_tool_result" && block.tool_use_id) {
+                  const id = block.tool_use_id;
+                  const call = pendingMcpCalls.get(id);
+                  if (!call) break;
+                  pendingMcpCalls.delete(id);
+                  reportedMcpIds.add(id);
+                  const tool = { id, name: call.name, serverLabel: call.serverLabel };
+                  input.onToolCall({ ...tool, arguments: mcpArguments(call.inputJson, call.input) });
+                  input.onToolResult({ ...tool, result: mcpResultText(block.content) });
                 }
                 break;
               }
@@ -1219,15 +1275,13 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                 if (delta.type === "text_delta" && delta.text) {
                   input.onTextDelta(delta.text);
                 } else if (delta.type === "input_json_delta" && delta.partial_json) {
-                  if (currentToolIndex >= 0 && pendingToolUses[currentToolIndex]) {
-                    pendingToolUses[currentToolIndex].inputJson += delta.partial_json;
-                  }
+                  if (currentTool) currentTool.inputJson += delta.partial_json;
                 }
                 break;
               }
 
               case "content_block_stop":
-                // Block is complete
+                currentTool = undefined;
                 break;
             }
           }
