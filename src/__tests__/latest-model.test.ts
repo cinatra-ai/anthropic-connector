@@ -505,9 +505,10 @@ describe("a chosen model", () => {
     const chosen = uiAction("saveConnection", { defaultModel: "claude-sonnet-5-6" });
     await expect(chosen).rejects.toThrow(/^The saved Anthropic key could not be read\.$/);
     importing = async () => Promise.reject(new Error("refused: made-up-key"));
-    const error = await uiAction("saveConnection", { apiKey: " made-up-key " }).catch((e) => e);
-    expect(error).toMatchObject({ message: "refused: [API key]" });
-    expect(inspect(error)).not.toContain("made-up-key");
+    await expect(uiAction("saveConnection", { apiKey: " made-up-key " })).resolves.toEqual({
+      banner: "error",
+      message: "refused: [API key] The connection service did not show which key it keeps. Check the connection.",
+    });
   });
 });
 

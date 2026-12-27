@@ -38,6 +38,7 @@ import {
   saveAnthropicAPISettings,
   clearAnthropicAPISettings,
   ConnectionChangeError,
+  changeAnthropicConnection,
   getAnthropicAPIStatus,
   getAnthropicSkillSyncCapabilityReady,
   saveAnthropicSkillSyncEnabled,
@@ -167,7 +168,9 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): AnthropicConnectorDeps {
       importConnection: (input) =>
         nango().importNangoConnection(input as Parameters<NangoSystemSurface["importNangoConnection"]>[0]),
       deleteConnection: (providerConfigKey, connectionId) =>
-        nango().deleteNangoConnection(providerConfigKey, connectionId),
+        (nango() as NangoSystemSurface & {
+          deleteNangoConnectionStrict(providerConfigKey: string, connectionId: string): Promise<unknown>;
+        }).deleteNangoConnectionStrict(providerConfigKey, connectionId),
       clearConnectionRecords: (connectorKey) => nango().clearNangoConnectionRecords(connectorKey),
       // Vendor identity is OPEN at the SDK (#12): the surface's key maps are
       // `Record<string, string>` (no SDK-frozen union), so this connector
@@ -412,24 +415,35 @@ export function register(ctx: ExtensionHostContext): void {
         if (refusal) return refusal;
       }
       const model = typeof fields.defaultModel === "string" ? fields.defaultModel : "";
-      if (model === LATEST_MODEL_OPTION) {
-        saveDefaultClaudeModel(undefined);
-      } else if (model && model !== getPersistedDefaultClaudeModel()) {
-        const refused = (why: string) => ({
-          banner: "error",
-          message: `The default model was not changed: ${why}`,
-        });
-        const key = await savedKey();
+      const refused = (why: string) => ({
+        banner: "error",
+        message: `The default model was not changed: ${why}`,
+      });
+      const latest = model === LATEST_MODEL_OPTION;
+      if (!model || (!latest && model === getPersistedDefaultClaudeModel())) {
+        return { banner: "saved" };
+      }
+      const key = latest ? null : await savedKey();
+      if (!latest) {
         const listed = key ? await listModels(key).catch((error: ModelListError) => error.message) : [];
         if (typeof listed === "string") return refused(listed);
         if (!listed.some(({ id }) => id === model)) return refused("this API key does not list that model.");
-        // Another person can replace the key while its list is read.
-        if ((await savedKey()) !== key) {
-          return refused("the API key was replaced meanwhile. Choose a model again.");
-        }
-        saveDefaultClaudeModel(model);
       }
-      return { banner: "saved" };
+      try {
+        return await changeAnthropicConnection(async () => {
+          // Another person can replace the key while its list is read.
+          if (!latest && (await savedKey()) !== key) {
+            return refused("the API key was replaced meanwhile. Choose a model again.");
+          }
+          saveDefaultClaudeModel(latest ? undefined : model);
+          return { banner: "saved" };
+        });
+      } catch (error) {
+        if (error instanceof ConnectionChangeError) {
+          return refused("another change to the connection is still running. Try again.");
+        }
+        throw error;
+      }
     },
   });
 
