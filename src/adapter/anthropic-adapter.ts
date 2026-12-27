@@ -40,6 +40,7 @@ import {
 } from "./adapter-floor";
 import { writeAnthropicLogFile } from "../telemetry";
 import { guardExits, withoutKey } from "../without-key";
+import { streamStop } from "./stream-stop";
 import { listModels } from "../latest-model";
 import { DECLARED_DEFAULT_CLAUDE_MODEL, effortFor, outputLimitFor } from "../model-rules";
 import { allText, jsonText } from "./answer-text";
@@ -1220,6 +1221,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           streamUseNativeBeta || streamUseBetaForDocs
             ? client.beta.messages.stream(streamBody as never)
             : client.messages.stream(streamBody as never);
+        const stop = streamStop(input.signal, stream);
 
         // Track tool use blocks being built during streaming
         const pendingToolUses: Array<{
@@ -1257,6 +1259,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                   };
                   pendingMcpCalls.set(block.id, call);
                   currentTool = call;
+                  stop.callBegins(block.id);
                 } else if (block.type === "mcp_tool_result" && block.tool_use_id) {
                   const id = block.tool_use_id;
                   const call = pendingMcpCalls.get(id);
@@ -1266,6 +1269,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                   const tool = { id, name: call.name, serverLabel: call.serverLabel };
                   input.onToolCall({ ...tool, arguments: mcpArguments(call.inputJson, call.input) });
                   input.onToolResult({ ...tool, result: mcpResultText(block.content) });
+                  stop.callEnds(id);
                 }
                 break;
               }
@@ -1289,6 +1293,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         } catch (error) {
           input.onError(error instanceof Error ? error : new Error("Anthropic stream failed"));
           break;
+        } finally {
+          stop.release();
         }
 
         await writeAnthropicLogFile({
