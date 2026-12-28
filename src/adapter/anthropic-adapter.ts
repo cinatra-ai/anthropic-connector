@@ -1187,7 +1187,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       for (let step = 0; step < maxSteps; step++) {
         // After a stop the caller allows no new step. A call that is still open gets its
         // result in this one, so the step only finishes it and is not announced.
-        if (!(input.signal?.aborted && pendingMcpCalls.size > 0)) input.onStepStart(step + 1);
+        const announced = !(input.signal?.aborted && pendingMcpCalls.size > 0);
+        if (announced) input.onStepStart(step + 1);
 
         // `streamUseNativeBeta` is the comprehensive routing:
         // beta-stream-with-container-skills OR GA-stream. Document attachments
@@ -1278,7 +1279,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
               case "content_block_delta": {
                 const delta = event.delta as { type: string; text?: string; partial_json?: string };
                 if (delta.type === "text_delta" && delta.text) {
-                  input.onTextDelta(delta.text);
+                  // After a stop the stream is read for the results of the calls only.
+                  if (!input.signal?.aborted) input.onTextDelta(delta.text);
                 } else if (delta.type === "input_json_delta" && delta.partial_json) {
                   if (currentTool) currentTool.inputJson += delta.partial_json;
                 }
@@ -1304,7 +1306,21 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           body: { stop_reason: finalMessage.stop_reason, content: finalMessage.content },
         });
 
-        input.onStepEnd(step + 1);
+        if (announced) input.onStepEnd(step + 1);
+
+        // The response was complete before the stop could end it. Only a call that is still
+        // open goes on, for its result. No tool of the caller runs any more.
+        if (input.signal?.aborted) {
+          const { stop_reason: reason } = finalMessage;
+          if (pendingMcpCalls.size > 0 && pendingToolUses.length === 0 && step + 1 < maxSteps && (reason === "pause_turn" || reason === "tool_use")) {
+            messages.push({ role: "assistant", content: finalMessage.content as ContentBlockParam[] });
+            continue;
+          }
+          const usage = extractAnthropicUsage(finalMessage);
+          if (usage) input.onUsageData?.(usage);
+          input.onError(new Error("The answer was stopped before it was complete."));
+          break;
+        }
 
         // A paused turn (a long web search or code execution) goes on in the next step:
         // the accumulated messages go back, and Anthropic resumes.
