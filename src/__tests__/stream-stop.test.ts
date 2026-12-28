@@ -9,6 +9,8 @@ import { createAnthropicProviderAdapter } from "../adapter/anthropic-adapter";
  * only the network is replaced, and it breaks off like a real one when it is aborted.
  */
 let push: (...events: Array<{ type: string } & Record<string, unknown>>) => void;
+/** The provider ends this response by itself. */
+let complete: () => void;
 let closed = false;
 let requests = 0;
 
@@ -24,10 +26,10 @@ async function answer(caller = new AbortController()) {
       start(controller) {
         push = (...events) => {
           if (closed) return;
-          for (const event of events) {
-            controller.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
-          }
+          // One push is one packet.
+          controller.enqueue(new TextEncoder().encode(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")));
         };
+        complete = () => controller.close();
         init?.signal?.addEventListener("abort", () => {
           closed = true;
           controller.error(init.signal!.reason);
@@ -70,6 +72,10 @@ const START = [{
   type: "message_start",
   message: { id: "m", type: "message", role: "assistant", model: "x", content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } },
 }];
+const PAUSE = [
+  { type: "message_delta", delta: { stop_reason: "pause_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+  { type: "message_stop" },
+];
 const TEXT = (text: string) => block({ type: "text", text: "" }, { type: "text_delta", text });
 const BEGIN = (id: string, name: string) => block({ type: "mcp_tool_use", id, name, server_name: "lab", input: {} });
 const FINISH = (id: string, _name: string, output: string) =>
@@ -87,7 +93,7 @@ it("a stop ends the stream at once when no tool runs", async () => {
   expect(onError).toHaveBeenCalledTimes(1);
 });
 
-it("a tool that the provider runs is finished and reported, and the next one does not begin", async () => {
+it("a tool that the provider runs is finished and reported, and then the connection is closed", async () => {
   const { caller, seen, finished } = await answer();
   await vi.waitFor(() => expect(requests).toBe(1));
   push(...START, ...BEGIN("a", "change_schedule"));
@@ -95,12 +101,58 @@ it("a tool that the provider runs is finished and reported, and the next one doe
   caller.abort();
   await arrive();
   expect(closed).toBe(false);
-  // The next call is already on its way in the same packet: it is not read either.
-  push(...FINISH("a", "change_schedule", "changed"), ...BEGIN("b", "send_mail"), ...FINISH("b", "send_mail", "sent"));
+  push(...FINISH("a", "change_schedule", "changed"));
   await finished;
+  // Nothing more is asked of the provider. What it does without a connection is not shown here.
   expect(closed).toBe(true);
   expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
   expect(requests).toBe(1);
+});
+
+it("a call that arrives in one packet with the last result has begun: it is finished and reported too", async () => {
+  const { caller, seen, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...BEGIN("a", "change_schedule"));
+  await arrive();
+  caller.abort();
+  push(...FINISH("a", "change_schedule", "changed"), ...BEGIN("b", "send_mail"));
+  await arrive();
+  expect(closed).toBe(false);
+  push(...FINISH("b", "send_mail", "sent"));
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step", "call change_schedule", "result changed", "call send_mail", "result sent"]);
+});
+
+it("a call that arrives complete in one packet with the last result is reported too", async () => {
+  const { caller, seen, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...BEGIN("a", "change_schedule"));
+  await arrive();
+  caller.abort();
+  push(...FINISH("a", "change_schedule", "changed"), ...BEGIN("b", "send_mail"), ...FINISH("b", "send_mail", "sent"));
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step", "call change_schedule", "result changed", "call send_mail", "result sent"]);
+});
+
+it("a call that is open when its step ends gets its result in the next step, which is not announced after a stop", async () => {
+  const { caller, seen, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...BEGIN("a", "change_schedule"));
+  await arrive();
+  caller.abort();
+  push(...PAUSE);
+  complete();
+  await vi.waitFor(() => expect(requests).toBe(2));
+  await arrive();
+  expect(closed).toBe(false);
+  index = 0;
+  push(...START, ...FINISH("a", "change_schedule", "changed"));
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
+  expect(requests).toBe(2);
 });
 
 it("of two tools that run at the same time both are finished", async () => {

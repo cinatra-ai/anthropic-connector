@@ -1185,7 +1185,9 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
       const reportedMcpIds = new Set<string>();
 
       for (let step = 0; step < maxSteps; step++) {
-        input.onStepStart(step + 1);
+        // After a stop the caller allows no new step. A call that is still open gets its
+        // result in this one, so the step only finishes it and is not announced.
+        if (!(input.signal?.aborted && pendingMcpCalls.size > 0)) input.onStepStart(step + 1);
 
         // `streamUseNativeBeta` is the comprehensive routing:
         // beta-stream-with-container-skills OR GA-stream. Document attachments
@@ -1221,7 +1223,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           streamUseNativeBeta || streamUseBetaForDocs
             ? client.beta.messages.stream(streamBody as never)
             : client.messages.stream(streamBody as never);
-        const stop = streamStop(input.signal, stream);
+        const stop = streamStop(input.signal, stream, pendingMcpCalls);
 
         // Track tool use blocks being built during streaming
         const pendingToolUses: Array<{
@@ -1259,7 +1261,6 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                   };
                   pendingMcpCalls.set(block.id, call);
                   currentTool = call;
-                  stop.callBegins(block.id);
                 } else if (block.type === "mcp_tool_result" && block.tool_use_id) {
                   const id = block.tool_use_id;
                   const call = pendingMcpCalls.get(id);
@@ -1269,7 +1270,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                   const tool = { id, name: call.name, serverLabel: call.serverLabel };
                   input.onToolCall({ ...tool, arguments: mcpArguments(call.inputJson, call.input) });
                   input.onToolResult({ ...tool, result: mcpResultText(block.content) });
-                  stop.callEnds(id);
+                  stop.callEnded();
                 }
                 break;
               }
