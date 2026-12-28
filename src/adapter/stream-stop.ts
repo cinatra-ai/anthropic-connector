@@ -6,6 +6,8 @@
  * ends after its result. This is why the signal is not handed to the SDK, which would cut
  * the connection at once (cinatra-ai/cinatra#7836). A call that has arrived together with
  * that result has begun as well, so what has arrived is read before the stream ends.
+ * A call begins when its arguments are complete. One that the model is still writing does
+ * not count: it would start only after the stop.
  */
 export function streamStop(
   signal: AbortSignal | undefined,

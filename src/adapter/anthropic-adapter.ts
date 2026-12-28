@@ -1183,6 +1183,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         inputJson: string;
       }>();
       const reportedMcpIds = new Set<string>();
+      // Those of them that Anthropic runs: their arguments are complete.
+      const runningMcpCalls = new Set<string>();
 
       for (let step = 0; step < maxSteps; step++) {
         // After a stop the caller allows no new step. A call that is still open gets its
@@ -1224,7 +1226,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           streamUseNativeBeta || streamUseBetaForDocs
             ? client.beta.messages.stream(streamBody as never)
             : client.messages.stream(streamBody as never);
-        const stop = streamStop(input.signal, stream, pendingMcpCalls);
+        const stop = streamStop(input.signal, stream, runningMcpCalls);
 
         // Track tool use blocks being built during streaming
         const pendingToolUses: Array<{
@@ -1233,6 +1235,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           inputJson: string;
         }> = [];
         let currentTool: { inputJson: string } | undefined;
+        let currentMcpId: string | undefined;
         let finalMessage: Awaited<ReturnType<typeof stream.finalMessage>>;
 
         try {
@@ -1240,6 +1243,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             switch (event.type) {
               case "content_block_start": {
                 currentTool = undefined;
+                currentMcpId = undefined;
                 const block = event.content_block as {
                   type: string;
                   id?: string;
@@ -1261,12 +1265,14 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                     inputJson: "",
                   };
                   pendingMcpCalls.set(block.id, call);
+                  currentMcpId = block.id;
                   currentTool = call;
                 } else if (block.type === "mcp_tool_result" && block.tool_use_id) {
                   const id = block.tool_use_id;
                   const call = pendingMcpCalls.get(id);
                   if (!call) break;
                   pendingMcpCalls.delete(id);
+                  runningMcpCalls.delete(id);
                   reportedMcpIds.add(id);
                   const tool = { id, name: call.name, serverLabel: call.serverLabel };
                   input.onToolCall({ ...tool, arguments: mcpArguments(call.inputJson, call.input) });
@@ -1288,6 +1294,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
               }
 
               case "content_block_stop":
+                if (currentMcpId) runningMcpCalls.add(currentMcpId);
+                currentMcpId = undefined;
                 currentTool = undefined;
                 break;
             }

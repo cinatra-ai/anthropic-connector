@@ -84,6 +84,9 @@ const END = (stop_reason: string) => [
 const PAUSE = END("pause_turn");
 const TEXT = (text: string) => block({ type: "text", text: "" }, { type: "text_delta", text });
 const BEGIN = (id: string, name: string) => block({ type: "mcp_tool_use", id, name, server_name: "lab", input: {} });
+/** The model still writes the call's arguments. */
+const WRITE = (id: string, name: string) =>
+  block({ type: "mcp_tool_use", id, name, server_name: "lab", input: {} }, { type: "input_json_delta", partial_json: "{" }).slice(0, -1);
 const FINISH = (id: string, _name: string, output: string) =>
   block({ type: "mcp_tool_result", tool_use_id: id, is_error: false, content: [{ type: "text", text: output }] });
 
@@ -256,6 +259,33 @@ it.each([[["a", "one"], ["b", "two"]], [["b", "two"], ["a", "one"]]])("of two to
   await finished;
   expect(closed).toBe(true);
   expect(seen).toEqual(["step", `call read_${first}`, `result ${one}`, `call read_${second}`, `result ${two}`]);
+});
+
+it("a call whose arguments are still being written does not start any more", async () => {
+  const { caller, seen, onError, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...WRITE("a", "send_mail"));
+  await arrive();
+  caller.abort();
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step"]);
+  expect(onError).toHaveBeenCalledTimes(1);
+});
+
+it("a running call is finished, and one whose arguments are still being written does not start any more", async () => {
+  const { caller, seen, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...BEGIN("a", "change_schedule"), ...WRITE("b", "send_mail"));
+  await arrive();
+  caller.abort();
+  await arrive();
+  expect(closed).toBe(false);
+  push(...FINISH("a", "change_schedule", "changed"));
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
+  expect(requests).toBe(1);
 });
 
 it("a stop that came before the request ends it too", async () => {
