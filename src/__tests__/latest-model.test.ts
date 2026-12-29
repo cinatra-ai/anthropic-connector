@@ -507,7 +507,7 @@ describe("a chosen model", () => {
     importing = async () => Promise.reject(new Error("refused: made-up-key"));
     await expect(uiAction("saveConnection", { apiKey: " made-up-key " })).resolves.toEqual({
       banner: "error",
-      message: "refused: [API key] The connection service did not show which key it keeps. Check the connection.",
+      message: "refused: [API key] The Anthropic connection could not be removed and may use a key that was not verified. Disconnect it and save the key again.",
     });
   });
 });

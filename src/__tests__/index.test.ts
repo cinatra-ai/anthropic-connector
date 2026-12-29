@@ -195,7 +195,7 @@ describe("saveAnthropicAPISettings — verify-before-persist (finding 1)", () =>
     });
   });
 
-  it("deletes an unverified first key without writing or clearing a pointer", async () => {
+  it("keeps an unverified first key out of use without deleting, or writing or clearing a pointer", async () => {
     const { nango } = makeDeps({
       configured: true,
       savedConnection: null,
@@ -203,22 +203,22 @@ describe("saveAnthropicAPISettings — verify-before-persist (finding 1)", () =>
     });
     await expect(saveAnthropicAPISettings({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
     expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
     expect(nango.clearConnectionRecords).not.toHaveBeenCalled();
     // No usable credential is reachable: no pointer was committed.
     await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
   });
 
-  it("treats a readback READ ERROR (not just a mismatch) as unverified and rolls back fail-closed", async () => {
+  it("treats a readback READ ERROR (not just a mismatch) as unverified and stores no pointer", async () => {
     const { nango } = makeDeps({ configured: true, savedConnection: null });
     nango.getCredentials.mockRejectedValueOnce(new Error("nango read blip"));
     await expect(saveAnthropicAPISettings({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
     expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
     expect(nango.clearConnectionRecords).not.toHaveBeenCalled();
   });
 
-  it("on a ROTATION (existing pointer) with a readback mismatch, deletes the mutated credential AND drops the stale pointer so it is NOT reachable", async () => {
+  it("on a ROTATION (existing pointer) with a readback mismatch, drops the stale pointer so the credential is NOT reachable, and deletes nothing", async () => {
     const { nango } = makeDeps({
       configured: true,
       // A prior verified pointer already references the deterministic location
@@ -228,23 +228,10 @@ describe("saveAnthropicAPISettings — verify-before-persist (finding 1)", () =>
     });
     await expect(saveAnthropicAPISettings({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
     expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
+    expect(nango.deleteConnection).not.toHaveBeenCalled();
     expect(nango.clearConnectionRecords).toHaveBeenCalledWith("claude");
-    // The mutated credential + stale pointer are gone → the pointer-gated read
-    // cannot reach the unverified credential (fail-closed rotation).
-    await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
-  });
-
-  it("still drops the pointer when the credential DELETE fails (fail-closed across a cleanup failure)", async () => {
-    const { nango } = makeDeps({
-      configured: true,
-      savedConnection: { providerConfigKey: PCK, connectionId: CID },
-      credentials: { apiKey: "sk-rotated-unverified" },
-    });
-    nango.deleteConnection.mockRejectedValueOnce(new Error("nango delete failed"));
-    await expect(saveAnthropicAPISettings({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
-    expect(nango.clearConnectionRecords).toHaveBeenCalledWith("claude");
+    // The stale pointer is gone → the pointer-gated read cannot reach the
+    // unverified credential (fail-closed rotation). It can be an older key.
     await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
   });
 

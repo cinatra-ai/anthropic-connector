@@ -2,17 +2,25 @@ import { withoutKey } from "./without-key";
 
 export class ConnectionChangeError extends Error {}
 
+const longestWait = 30_000;
+
 export function inOrder<T>(queue: string, name: string, run: () => T | Promise<T>): Promise<T> {
   const queues = globalThis as typeof globalThis & { [key: symbol]: Promise<void> | undefined };
   const slot = Symbol.for(queue);
   const previous = queues[slot] ?? Promise.resolve();
+  const tooLate = () => new ConnectionChangeError(
+    `Another change to the ${name} connection is still running. Nothing was changed. Try again.`,
+  );
+  const asked = performance.now();
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ConnectionChangeError(
-      `Another change to the ${name} connection is still running. Nothing was changed. Try again.`,
-    )), 30_000);
+    timer = setTimeout(() => reject(tooLate()), longestWait);
   });
-  const result = Promise.race([previous, timeout]).finally(() => clearTimeout(timer)).then(run);
+  const result = Promise.race([previous, timeout]).finally(() => clearTimeout(timer)).then(() => {
+    // A blocked process runs its timers late, so the time is read again before the start.
+    if (performance.now() - asked >= longestWait) throw tooLate();
+    return run();
+  });
   // A timed-out waiter must not let the next change pass its predecessor.
   queues[slot] = Promise.allSettled([previous, result]).then(() => {});
   return result;
@@ -57,12 +65,12 @@ export async function saveKey<T>(
   const unknown = "It could not be checked what is stored now.";
   const unchanged = "Nothing was saved. The earlier connection was not changed.";
   function fail(reason: string, state: string): never {
-    throw new ConnectionChangeError(withoutKey(`${reason} ${state}`, key));
+    throw new ConnectionChangeError(withoutKey(`${reason} ${state}`.trim(), key));
   }
 
-  let used: boolean;
+  let before: Copy | null;
   try {
-    used = matches(ops.readPointer(), ops.own);
+    before = ops.readPointer();
   } catch {
     return fail("The connection could not be stored.", unknown);
   }
@@ -83,7 +91,7 @@ export async function saveKey<T>(
     if (copyMayRemain) {
       return fail(reason, `${name} is not connected. A copy of the key may still exist at the connection service.`);
     }
-    return fail(reason, used ? `Nothing was saved, and ${name} is disconnected.` : "Nothing was saved.");
+    return fail(reason, before ? `Nothing was saved, and ${name} is disconnected.` : "Nothing was saved.");
   }
 
   try {
@@ -100,21 +108,21 @@ export async function saveKey<T>(
   }
   // An import can succeed even when its reply is lost.
   const readback = await ops.readKey().catch(() => null);
-  const remove = () => confirmed(() => ops.deleteCopy(ops.own));
   if (readback !== key) {
+    // Nothing proves that this save wrote the stored key, so it stays: it can be an older one.
     if (rejection !== undefined) {
-      if (!used) return failed(rejection, !(await remove()));
-      return failed(rejection, false, readback ? unchanged :
-        "The connection service did not show which key it keeps. Check the connection.");
+      if (readback) return failed(rejection);
+      // No key and an unreadable one give the same answer: claim nothing about a copy.
+      if (!matches(before, ops.own)) {
+        return fail(rejection, before ? "The earlier connection was not changed." : "");
+      }
     }
-    if (used) await confirmed(ops.clearPointers);
-    const deleted = await remove();
+    // The pointer says that its key was verified. This one can be the new key, so no call may use it.
+    if (matches(before, ops.own)) await confirmed(ops.clearPointers);
     return failed(
-      "Nango credential verification failed: the readback value did not match the saved credential.",
-      !deleted,
-      deleted
-        ? `The ${name} connection has no key any more. Disconnect it and save the key again.`
-        : `The ${name} connection could not be removed and may use a key that was not verified. Disconnect it and save the key again.`,
+      rejection ?? "Nango credential verification failed: the readback value did not match the saved credential.",
+      true,
+      `The ${name} connection could not be removed and may use a key that was not verified. Disconnect it and save the key again.`,
     );
   }
 
@@ -128,7 +136,11 @@ export async function saveKey<T>(
     } catch {
       return fail(reason, unknown);
     }
-    if (!matches(now, ops.own)) return failed(reason, !(await remove()));
+    if (!matches(now, ops.own)) {
+      // After a refused import the same key can be one that was there before, so it stays.
+      const deleted = rejection === undefined && await confirmed(() => ops.deleteCopy(ops.own));
+      return failed(reason, !deleted);
+    }
   }
 
   try {
@@ -142,19 +154,17 @@ export async function saveKey<T>(
 
 export async function disconnect(name: string, ops: Operations) {
   const failure = new ConnectionChangeError(`The ${name} connection could not be removed. Try again.`);
-  let saved: Copy | null;
   try {
-    saved = ops.readPointer();
+    const saved = ops.readPointer();
+    // Only the pointer knows the address of another copy, so it stays until that copy is gone.
+    if (saved && !matches(saved, ops.own)) await ops.deleteCopy(saved);
     if (!(await confirmed(ops.clearPointers)) && ops.readPointer()) throw failure;
   } catch {
     throw failure;
   }
 
   const cleared = await confirmed(ops.clearSettings);
-  const remove = (copy: Copy) => confirmed(() => ops.deleteCopy(copy));
-  const otherDeleted = !saved || matches(saved, ops.own) || await remove(saved);
-  const ownDeleted = await remove(ops.own);
-  if (!otherDeleted || !ownDeleted) {
+  if (!(await confirmed(() => ops.deleteCopy(ops.own)))) {
     const detail = cleared ? "" : ", but its settings could not be cleared";
     throw new ConnectionChangeError(
       `${name} is disconnected here${detail}. The copy of the key at the connection service may still exist.`,
