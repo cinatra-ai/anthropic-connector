@@ -37,6 +37,7 @@ import {
   getPersistedDefaultClaudeModel,
   saveAnthropicAPISettings,
   clearAnthropicAPISettings,
+  ConnectionChangeError,
   getAnthropicAPIStatus,
   getAnthropicSkillSyncCapabilityReady,
   saveAnthropicSkillSyncEnabled,
@@ -160,7 +161,9 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): AnthropicConnectorDeps {
       importConnection: (input) =>
         nango().importNangoConnection(input as Parameters<NangoSystemSurface["importNangoConnection"]>[0]),
       deleteConnection: (providerConfigKey, connectionId) =>
-        nango().deleteNangoConnection(providerConfigKey, connectionId),
+        (nango() as NangoSystemSurface & {
+          deleteNangoConnectionStrict(providerConfigKey: string, connectionId: string): Promise<unknown>;
+        }).deleteNangoConnectionStrict(providerConfigKey, connectionId),
       clearConnectionRecords: (connectorKey) => nango().clearNangoConnectionRecords(connectorKey),
       // Vendor identity is OPEN at the SDK (#12): the surface's key maps are
       // `Record<string, string>` (no SDK-frozen union), so this connector
@@ -428,10 +431,16 @@ export function register(ctx: ExtensionHostContext): void {
   // credential + cinatra-side pointer rows).
   ctx.ui.registerAction({
     id: "clearConnection",
-    handler: async (): Promise<{ banner: string }> => {
+    handler: async (): Promise<{ banner: string; message?: string }> => {
       await requireManage();
-      await clearAnthropicAPISettings();
-      return { banner: "cleared" };
+      try {
+        await clearAnthropicAPISettings();
+        return { banner: "cleared" };
+      } catch (error) {
+        // An outcome in our own words becomes the error notice; another error stays one.
+        if (!(error instanceof ConnectionChangeError)) throw error;
+        return { banner: "error", message: error.message };
+      }
     },
   });
 

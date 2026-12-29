@@ -296,7 +296,7 @@ describe("clearAnthropicAPISettings — full disconnect (finding 2)", () => {
         throw new Error("nango down");
       },
     });
-    await expect(clearAnthropicAPISettings()).rejects.toThrow(/nango down/);
+    await expect(clearAnthropicAPISettings()).rejects.toThrow(/^Anthropic is disconnected here\./);
     expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "sk-legacy" } });
   });
 });
