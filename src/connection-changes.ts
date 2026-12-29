@@ -57,6 +57,12 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The service checks a key before it stores it. A timeout or a server error can also follow a stored key. */
+function refusedKey(error: unknown) {
+  const { status } = (error ?? {}) as { status?: unknown };
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+}
+
 export async function saveKey<T>(
   name: string,
   key: string,
@@ -104,6 +110,8 @@ export async function saveKey<T>(
   try {
     await ops.importKey(key);
   } catch (error) {
+    // Nothing was written. The same key can be there from before, and it is refused now.
+    if (refusedKey(error)) return failed(message(error));
     rejection = message(error);
   }
   // An import can succeed even when its reply is lost.

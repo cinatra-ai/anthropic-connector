@@ -84,8 +84,13 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
       importNangoConnection: async (input: Copy & { credentials: { apiKey: string } }) => {
         await step("import");
         if (fail("import")) throw new Error("Import refused " + key);
+        if (fail("refusedKey")) {
+          throw Object.assign(new Error("Import refused " + input.credentials.apiKey), { status: 400 });
+        }
         if (!fail("ignoredImport")) keys[id(input)] = input.credentials.apiKey;
         if (fail("lostImport")) throw new Error(key);
+        if (fail("timedOutImport")) throw Object.assign(new Error(key), { status: 408 });
+        if (fail("brokenImport")) throw Object.assign(new Error(key), { status: 503 });
       },
       getNangoCredentials: async (provider: string, connection: string, opts?: { forceRefresh?: boolean }) => {
         const value = keys[provider + "/" + connection] ?? null;
@@ -185,6 +190,12 @@ const lostUnread: [Outcome, Outcome] = [
   [other, both, initial, "old", lost + "The earlier connection was not changed."],
 ];
 
+const refusedKey: [Outcome, Outcome, Outcome] = [
+  [null, none, initial, null, refused + nothing],
+  [own, old, initial, "old", refused + unchanged],
+  [other, legacy, initial, "old", refused + unchanged],
+];
+
 // Each row gives the outcomes for no pointer, our copy and another copy.
 const saves: Row[] = [
   ["", success, success, replaced],
@@ -194,7 +205,12 @@ const saves: Row[] = [
   ["import read", importFailed[1], [null, old, initial, null, refused + leftover], importFailed[3]],
   ["import read clear", importFailed[1], [own, old, initial, "old", refused + unsafe], importFailed[3]],
   ["import read lostClear", importFailed[1], [null, old, initial, null, refused + leftover], importFailed[3]],
+  // A clear refusal wrote nothing, so an unreadable key changes nothing either.
+  ["refusedKey", ...refusedKey],
+  ["refusedKey read", ...refusedKey],
   ["lostImport", success, success, replaced],
+  ["timedOutImport", success, success, replaced],
+  ["brokenImport", success, success, replaced],
   ["lostImport delete", success, success, replaced],
   // The new key may be the one that is stored: nothing may use it, and the answer must not call it the old one.
   ["lostImport read", lostUnread[0], [null, fresh, initial, null, lost + leftover], lostUnread[1]],
@@ -267,7 +283,7 @@ for (const [index, before] of [null, own, other].entries()) {
       "faults [$faults]", async ({ faults, expected }) => {
         const host = service(before, faults);
         await check(save(), host.state, expected);
-        expect(host.calls.filter((call) => call.endsWith("Read") || call === "read")).toHaveLength(faults === "setup" ? 0 : 1);
+        expect(host.calls.filter((call) => call.endsWith("Read") || call === "read")).toHaveLength(faults === "setup" || faults.startsWith("refusedKey") ? 0 : 1);
       },
     );
   });
@@ -316,6 +332,21 @@ describe("a stored key without a pointer", () => {
       ? [other, both, initial, "old", store + unused]
       : [null, fresh, initial, null, store + leftover]);
     expect(host.calls).not.toContain("delete");
+  });
+
+  // The service can already hold the key that it refuses now.
+  it.each([null, other])("does not use a refused key that is stored already", async (before) => {
+    const host = service(before, "refusedKey", fresh);
+    await check(save(), host.state, before
+      ? [other, both, initial, "old", refused + unchanged]
+      : [null, fresh, initial, null, refused + nothing]);
+    expect(host.calls).toEqual(["setup", "import"]);
+  });
+
+  it("does not call a refused key saved when it is the one in use", async () => {
+    const host = service(own, "refusedKey");
+    await check(save("old"), host.state, [own, old, initial, "old", refused + unchanged]);
+    expect(host.calls).toEqual(["setup", "import"]);
   });
 
   it("keeps the key when an import without effect ends the connection", async () => {
