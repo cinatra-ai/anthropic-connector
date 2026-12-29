@@ -161,6 +161,8 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): AnthropicConnectorDeps {
       importConnection: (input) =>
         nango().importNangoConnection(input as Parameters<NangoSystemSurface["importNangoConnection"]>[0]),
       deleteConnection: (providerConfigKey, connectionId) =>
+        nango().deleteNangoConnection(providerConfigKey, connectionId),
+      deleteConnectionStrict: async (providerConfigKey, connectionId) =>
         (nango() as NangoSystemSurface & {
           deleteNangoConnectionStrict(providerConfigKey: string, connectionId: string): Promise<unknown>;
         }).deleteNangoConnectionStrict(providerConfigKey, connectionId),

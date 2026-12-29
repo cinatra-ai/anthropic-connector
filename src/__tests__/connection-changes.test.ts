@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearAnthropicAPISettings as disconnect,
   ConnectionChangeError,
+  saveAnthropicAPISettings,
   getConfiguredAnthropicConnection,
   type AnthropicAPISettings,
 } from "../index";
@@ -21,7 +22,7 @@ const cleared = {};
 function service(pointer: Copy | null, faults = "") {
   const keys: Record<string, string> = pointer ? { [id(pointer)]: "old" } : {};
   let settings: AnthropicAPISettings = initial;
-  let unreadable = false;
+  let unreadable = faults.split(" ").includes("read");
   const calls: string[] = [];
   const fail = (step: string) => faults.split(" ").includes(step);
   const actions: Record<string, (input: unknown) => Promise<unknown>> = {};
@@ -73,7 +74,8 @@ function service(pointer: Copy | null, faults = "") {
   } as unknown as Parameters<typeof register>[0]);
   return {
     actions, calls, keys, strict,
-    recover() { faults = ""; },
+    services,
+    recover() { faults = ""; unreadable = false; },
     async state() {
       unreadable = false;
       return [pointer, keys, settings, (await getConfiguredAnthropicConnection())?.apiKey ?? null];
@@ -88,6 +90,7 @@ afterEach(() => {
 const none = {};
 const old = { [id(own)]: "old" };
 const legacy = { [id(other)]: "old" };
+const both = { ...legacy, [id(own)]: "own" };
 type Outcome = [Copy | null, Record<string, string>, AnthropicAPISettings, string | null, string?];
 type Row = [string, Outcome, Outcome, Outcome];
 const stuck = "The Anthropic connection could not be removed. Try again.";
@@ -144,9 +147,57 @@ for (const [index, before] of [null, own, other].entries()) {
   });
 }
 
+// Without the pointer, the address of another copy is unknown, so nothing may change.
+describe("a pointer that cannot be read", () => {
+  it.each([[own, stillOwn], [other, stillOther]] as const)("changes nothing (%o)", async (before, expected) => {
+    const host = service(before, "read");
+    await check(disconnect(), host.state, expected);
+    expect(host.calls).toEqual([]);
+    host.recover();
+    await check(disconnect(), host.state, gone);
+  });
+});
+
+// Saving takes the deletion it always took, and one failed cleanup never skips the other.
+describe("a saved key that does not read back", () => {
+  it.each(["", "previous"])("is removed together with its pointer (faults [%s])", async (faults) => {
+    const host = service(own);
+    const surface = host.services["nango-system"] as Record<string, unknown>;
+    const previous = vi.fn(async () => {
+      if (faults) throw new Error(secret);
+      delete host.keys[id(own)];
+    });
+    delete surface.deleteNangoConnectionStrict;
+    Object.assign(surface, {
+      deleteNangoConnection: previous,
+      ensureNangoIntegration: async () => {},
+      importNangoConnection: async () => { host.keys[id(own)] = "another"; },
+    });
+    await expect(saveAnthropicAPISettings({ apiKey: "new" })).rejects.toThrow("did not match the saved credential");
+    expect(previous).toHaveBeenCalledWith(own.providerConfigKey, own.connectionId);
+    expect(host.calls).toEqual(["clear"]);
+    const [pointer, , settings, visible] = await host.state();
+    expect([pointer, settings, visible]).toEqual([null, initial, null]);
+  });
+});
+
 // Matching just the id can erase another integration's key.
 describe("provider settings", () => {
   const unrelated = { ...own, providerConfigKey: "unrelated" };
+  it("keeps the own copy beside another pointer while a step fails", async () => {
+    for (const [faults, expected] of [
+      ["deleteOther", [other, both, initial, "old", stuck]],
+      ["clear", [other, { [id(own)]: "own" }, initial, null, stuck]],
+      ["delete", [null, { [id(own)]: "own" }, cleared, null, warning]],
+      ["settings delete", [null, { [id(own)]: "own" }, initial, null, combined]],
+    ] as [string, Outcome][]) {
+      const host = service(other, faults);
+      host.keys[id(own)] = "own";
+      await check(disconnect(), host.state, expected);
+      host.recover();
+      await check(disconnect(), host.state, gone);
+    }
+  });
   it("disconnects only the named copy and its own copy", async () => {
     const host = service(other);
     host.keys[id(unrelated)] = "unrelated";

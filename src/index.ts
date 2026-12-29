@@ -310,7 +310,7 @@ export async function clearAnthropicAPISettings() {
     own: { providerConfigKey: nango.providerConfigKeys.claude, connectionId: nango.connectionIds.claude },
     readPointer: () => nango.getPrimarySavedConnection("claude"),
     clearPointers: () => nango.clearConnectionRecords("claude"),
-    deleteCopy: (copy) => nango.deleteConnection(copy.providerConfigKey, copy.connectionId),
+    deleteCopy: (copy) => nango.deleteConnectionStrict(copy.providerConfigKey, copy.connectionId),
     clearSettings: () => writeSettings({}),
   });
 }

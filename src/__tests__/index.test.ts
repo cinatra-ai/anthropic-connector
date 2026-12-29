@@ -60,6 +60,7 @@ function makeDeps(opts: {
     ensureIntegration: vi.fn(async () => ({})),
     importConnection: vi.fn(async (_input: Record<string, unknown>) => ({})),
     deleteConnection: vi.fn(opts.deleteConnectionImpl ?? (async () => ({}))),
+    deleteConnectionStrict: vi.fn(opts.deleteConnectionImpl ?? (async () => ({}))),
     clearConnectionRecords: vi.fn(async (_key: "claude") => {
       savedConnection = null;
     }),
@@ -280,7 +281,7 @@ describe("clearAnthropicAPISettings — full disconnect (finding 2)", () => {
     });
     await clearAnthropicAPISettings();
     expect(store).toStrictEqual({ anthropic: {}, anthropic_connection: { apiKey: "sk-legacy" } });
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
+    expect(nango.deleteConnectionStrict).toHaveBeenCalledWith(PCK, CID);
     expect(nango.clearConnectionRecords).toHaveBeenCalledWith("claude");
     // After clear, nothing resolves the credential anymore.
     await expect(getConfiguredAnthropicConnection()).resolves.toBeNull();
