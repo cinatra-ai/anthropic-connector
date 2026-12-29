@@ -160,28 +160,34 @@ describe("a pointer that cannot be read", () => {
 
 // Saving takes the deletion it always took, and one failed cleanup never skips the other.
 describe("a saved key that does not read back", () => {
-  it.each(["", "previous"])("is removed together with its pointer (faults [%s])", async (faults) => {
-    const host = service(own);
+  const unverified = { [id(own)]: "another" };
+  it.each<[string, string, Copy | null, Record<string, string>]>([
+    ["nothing fails", "", null, none],
+    ["the deletion fails", "previous", null, unverified],
+    ["clearing the pointer fails", "clear", own, none],
+  ])("when %s, exactly what could not be removed stays", async (_, faults, pointer, keys) => {
+    const host = service(own, faults);
     const surface = host.services["nango-system"] as Record<string, unknown>;
-    const previous = vi.fn(async () => {
-      if (faults) throw new Error(secret);
-      delete host.keys[id(own)];
+    const previous = vi.fn(async (provider: string, connection: string) => {
+      host.calls.push("previous");
+      if (faults.includes("previous")) throw new Error(secret);
+      delete host.keys[provider + "/" + connection];
     });
+    // A service from before the deletion that reports a failure.
     delete surface.deleteNangoConnectionStrict;
     Object.assign(surface, {
       deleteNangoConnection: previous,
       ensureNangoIntegration: async () => {},
       importNangoConnection: async () => { host.keys[id(own)] = "another"; },
     });
-    await expect(saveAnthropicAPISettings({ apiKey: "new" })).rejects.toThrow("did not match the saved credential");
-    expect(previous).toHaveBeenCalledWith(own.providerConfigKey, own.connectionId);
-    expect(host.calls).toEqual(["clear"]);
-    const [pointer, , settings, visible] = await host.state();
-    expect([pointer, settings, visible]).toEqual([null, initial, null]);
+    const error = await saveAnthropicAPISettings({ apiKey: "new" }).catch((reason: unknown) => reason);
+    expect(error).toHaveProperty("message", expect.stringContaining("did not match the saved credential"));
+    expect(host.calls).toEqual(["previous", "clear"]);
+    expect(await host.state()).toStrictEqual([pointer, keys, initial, null]);
   });
 });
 
-// Matching just the id can erase another integration's key.
+// Only the same provider setting with the same id is the connector's own copy.
 describe("provider settings", () => {
   const unrelated = { ...own, providerConfigKey: "unrelated" };
   it("keeps the own copy beside another pointer while a step fails", async () => {
@@ -203,6 +209,15 @@ describe("provider settings", () => {
     host.keys[id(unrelated)] = "unrelated";
     host.keys[id(own)] = "older";
     await check(disconnect(), host.state, [null, { [id(unrelated)]: "unrelated" }, cleared, null]);
+  });
+  it.each([
+    ["the same connection id under another provider setting", unrelated],
+    ["another connection id under its own provider setting", { ...own, connectionId: "older" }],
+  ])("deletes a copy with %s, and its own copy", async (_, pointer) => {
+    const host = service(pointer);
+    host.keys[id(own)] = "older";
+    await check(disconnect(), host.state, gone);
+    expect(host.calls).toEqual(["deleteOther", "clear", "settings", "delete"]);
   });
 });
 
