@@ -74,7 +74,10 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
         const value = keys[provider + "/" + connection] ?? null;
         if (opts?.forceRefresh) {
           calls.push("read");
-          if (fail("read") || (fail("laterRead") && calls.indexOf("read") < calls.length - 1)) throw new Error(key);
+          if (fail("read")) throw new Error(key);
+          // The connection service answers "no key" when it cannot read one.
+          const reads = calls.filter((call) => call === "read").length;
+          if (reads > 1 && fail("laterRead") || reads > 2 && fail("lastRead")) return null;
           // The service carries out the import after it has answered this reading.
           if (fail("lateImport")) keys[id(own)] = key;
           if (fail("wrong")) return "different";
@@ -130,6 +133,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   _resetAnthropicDepsForTests();
 });
 
@@ -372,8 +376,9 @@ describe("page notices", () => {
   });
 
   // The key is stored by then, so the person must not read that everything failed.
-  it.each([["model", "latest"], ["laterRead", "another-model"]])(
+  it.each([["model", "latest"], ["laterRead", "another-model"], ["lastRead", "another-model"]])(
     "says that the key is saved when the model of the same form cannot be [%s]", async (faults, defaultModel) => {
+      vi.stubGlobal("fetch", async () => Response.json({ data: [{ type: "model", id: "another-model", display_name: "Another", created_at: "2026-01-01T00:00:00Z" }], has_more: false }));
       const host = service(own, faults);
       await expect(host.actions.saveConnection({ apiKey: key, defaultModel })).resolves.toEqual({
         banner: "error", message: settingsError,

@@ -394,7 +394,13 @@ export function register(ctx: ExtensionHostContext): void {
   });
 
   /** Write the choice of the default model, or say why the choice stays as it was. */
-  const saveModel = async (model: string): Promise<{ banner: string; message?: string }> => {
+  const saveModel = async (model: string, keySaved: boolean): Promise<{ banner: string; message?: string }> => {
+    // The connection service answers "no key" also when it cannot read the one just saved.
+    const readKey = async () => {
+      const key = await savedKey();
+      if (keySaved && !key) throw new Error("The saved Anthropic key could not be read.");
+      return key;
+    };
     if (model === LATEST_MODEL_OPTION) {
       saveDefaultClaudeModel(undefined);
     } else if (model && model !== getPersistedDefaultClaudeModel()) {
@@ -402,12 +408,12 @@ export function register(ctx: ExtensionHostContext): void {
         banner: "error",
         message: `The default model was not changed: ${why}`,
       });
-      const key = await savedKey();
+      const key = await readKey();
       const listed = key ? await listModels(key).catch((error: ModelListError) => error.message) : [];
       if (typeof listed === "string") return refused(listed);
       if (!listed.some(({ id }) => id === model)) return refused("this API key does not list that model.");
       // Another person can replace the key while its list is read.
-      if ((await savedKey()) !== key) {
+      if ((await readKey()) !== key) {
         return refused("the API key was replaced meanwhile. Choose a model again.");
       }
       saveDefaultClaudeModel(model);
@@ -437,9 +443,9 @@ export function register(ctx: ExtensionHostContext): void {
         if (refusal) return refusal;
       }
       const model = typeof fields.defaultModel === "string" ? fields.defaultModel : "";
-      return saveModel(model).catch((error) => {
-        // The key of the same submission is stored by now.
-        if (apiKey.trim()) return told(settingsNotWritten("Anthropic"));
+      const keySaved = apiKey.trim() !== "";
+      return saveModel(model, keySaved).catch((error) => {
+        if (keySaved) return told(settingsNotWritten("Anthropic"));
         throw error;
       });
     },
