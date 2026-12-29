@@ -42,7 +42,7 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
       read: () => settings,
       write: (_: string, value: AnthropicAPISettings) => {
         calls.push("settings");
-        if (fail("settings")) throw new Error(key);
+        if (fail("settings") || (fail("model") && calls.indexOf("settings") < calls.length - 1)) throw new Error(key);
         settings = value;
       },
     },
@@ -74,7 +74,7 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
         const value = keys[provider + "/" + connection] ?? null;
         if (opts?.forceRefresh) {
           calls.push("read");
-          if (fail("read")) throw new Error(key);
+          if (fail("read") || (fail("laterRead") && calls.indexOf("read") < calls.length - 1)) throw new Error(key);
           // The service carries out the import after it has answered this reading.
           if (fail("lateImport")) keys[id(own)] = key;
           if (fail("wrong")) return "different";
@@ -157,7 +157,7 @@ const success: Outcome = [own, fresh, saved, key];
 const replaced: Outcome = [own, both, saved, key];
 const importFailed: Row = ["import",
   [null, none, initial, null, refused.trim()],
-  [own, old, initial, "old", refused + unknown],
+  [null, old, initial, null, refused + leftover],
   [other, legacy, initial, "old", kept]];
 // The copy stays: another save can have written it meanwhile.
 const pointerFailed: [Outcome, Outcome, Outcome] = [
@@ -194,7 +194,10 @@ const saves: Row[] = [
   ["refusedKey", ...refusedKey],
   ["refusedKey read", ...refusedKey],
   ["lostImport", success, success, replaced],
-  ["lateImport", lostUnread[0], [own, fresh, initial, key, lost + unknown], lostUnread[1]],
+  ["import clear", importFailed[1], [own, old, initial, "old", refused + unsafe], importFailed[3]],
+  ["import lostClear", ...importFailed.slice(1) as [Outcome, Outcome, Outcome]],
+  // The key arrives after the reading that still showed the old one: no call may use it.
+  ["lateImport", lostUnread[0], [null, fresh, initial, null, lost + leftover], lostUnread[1]],
   ["timedOutImport", success, success, replaced],
   ["brokenImport", success, success, replaced],
   // The new key may be the one that is stored: nothing may use it, and the answer must not call it the old one.
@@ -245,7 +248,7 @@ const removals: Row[] = [
 async function check(work: Promise<unknown>, state: () => Promise<unknown>, expected: Outcome) {
   const [pointer, keys, settings, visible, error] = expected;
   if (error) {
-    const result = await work.catch((reason) => reason);
+    const result = await work.then(() => expect.unreachable("nothing failed"), (reason) => reason);
     expect(result).toBeInstanceOf(ConnectionChangeError);
     expect(result).toHaveProperty("message", error);
   } else {
@@ -366,6 +369,23 @@ describe("page notices", () => {
     const host = service(own, "delete");
     await expect(host.actions.clearConnection({})).resolves.toEqual({ banner: "error", message: warning });
     expect(host.strict).toHaveBeenCalledWith(own.providerConfigKey, own.connectionId);
+  });
+
+  // The key is stored by then, so the person must not read that everything failed.
+  it.each([["model", "latest"], ["laterRead", "another-model"]])(
+    "says that the key is saved when the model of the same form cannot be [%s]", async (faults, defaultModel) => {
+      const host = service(own, faults);
+      await expect(host.actions.saveConnection({ apiKey: key, defaultModel })).resolves.toEqual({
+        banner: "error", message: settingsError,
+      });
+      expect(await host.state()).toMatchObject([own, fresh, { defaultModel: "old-model" }, key]);
+    },
+  );
+
+  it("reports a model that cannot be written without a new key as a failure", async () => {
+    const host = service(own, "settings");
+    await expect(host.actions.saveConnection({ defaultModel: "latest" })).rejects.toThrow();
+    expect(await host.state()).toEqual([own, old, initial, "old"]);
   });
 
   it("removes the submitted key from service errors for direct saves and the page", async () => {

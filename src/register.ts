@@ -38,6 +38,7 @@ import {
   saveAnthropicAPISettings,
   clearAnthropicAPISettings,
   ConnectionChangeError,
+  settingsNotWritten,
   getAnthropicAPIStatus,
   getAnthropicSkillSyncCapabilityReady,
   saveAnthropicSkillSyncEnabled,
@@ -392,6 +393,28 @@ export function register(ctx: ExtensionHostContext): void {
     },
   });
 
+  /** Write the choice of the default model, or say why the choice stays as it was. */
+  const saveModel = async (model: string): Promise<{ banner: string; message?: string }> => {
+    if (model === LATEST_MODEL_OPTION) {
+      saveDefaultClaudeModel(undefined);
+    } else if (model && model !== getPersistedDefaultClaudeModel()) {
+      const refused = (why: string) => ({
+        banner: "error",
+        message: `The default model was not changed: ${why}`,
+      });
+      const key = await savedKey();
+      const listed = key ? await listModels(key).catch((error: ModelListError) => error.message) : [];
+      if (typeof listed === "string") return refused(listed);
+      if (!listed.some(({ id }) => id === model)) return refused("this API key does not list that model.");
+      // Another person can replace the key while its list is read.
+      if ((await savedKey()) !== key) {
+        return refused("the API key was replaced meanwhile. Choose a model again.");
+      }
+      saveDefaultClaudeModel(model);
+    }
+    return { banner: "saved" };
+  };
+
   // WRITE (manage-gated): persist the API key (synced to Nango) and the default model.
   // The schema-config form posts the fields as JSON. A blank apiKey is ABSENT (no
   // overwrite), because the form sends an empty secret input when untouched. "Latest"
@@ -414,24 +437,11 @@ export function register(ctx: ExtensionHostContext): void {
         if (refusal) return refusal;
       }
       const model = typeof fields.defaultModel === "string" ? fields.defaultModel : "";
-      if (model === LATEST_MODEL_OPTION) {
-        saveDefaultClaudeModel(undefined);
-      } else if (model && model !== getPersistedDefaultClaudeModel()) {
-        const refused = (why: string) => ({
-          banner: "error",
-          message: `The default model was not changed: ${why}`,
-        });
-        const key = await savedKey();
-        const listed = key ? await listModels(key).catch((error: ModelListError) => error.message) : [];
-        if (typeof listed === "string") return refused(listed);
-        if (!listed.some(({ id }) => id === model)) return refused("this API key does not list that model.");
-        // Another person can replace the key while its list is read.
-        if ((await savedKey()) !== key) {
-          return refused("the API key was replaced meanwhile. Choose a model again.");
-        }
-        saveDefaultClaudeModel(model);
-      }
-      return { banner: "saved" };
+      return saveModel(model).catch((error) => {
+        // The key of the same submission is stored by now.
+        if (apiKey.trim()) return told(settingsNotWritten("Anthropic"));
+        throw error;
+      });
     },
   });
 

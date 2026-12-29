@@ -39,6 +39,9 @@ function refusedKey(error: unknown) {
   return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
 }
 
+export const settingsNotWritten = (name: string) =>
+  new ConnectionChangeError(`The ${name} key is saved and in use, but the settings could not be written.`);
+
 export async function saveKey<T>(
   name: string,
   key: string,
@@ -94,16 +97,12 @@ export async function saveKey<T>(
   const readback = await ops.readKey().catch(() => null);
   if (readback !== key) {
     // Nothing proves that this save wrote the stored key, so it stays: it can be an older one.
-    if (rejection !== undefined) {
-      // The service can still store the new key after this reading, so do not say that nothing changed.
-      // The pointer stays: a failed import must not end a working connection.
-      if (readback) return failed(rejection, true, unknown);
-      // No key and an unreadable one give the same answer: claim nothing about a copy.
-      if (!matches(before, ops.own)) {
-        return fail(rejection, before ? "The earlier connection was not changed." : "");
-      }
+    // No key and an unreadable one give the same answer: claim nothing about a copy.
+    if (rejection !== undefined && !readback && !matches(before, ops.own)) {
+      return fail(rejection, before ? "The earlier connection was not changed." : "");
     }
-    // The pointer says that its key was verified. This one can be the new key, so no call may use it.
+    // The pointer says that its key was verified. This one can be the new key, or become it when
+    // the service carries out the import after this reading. So no call may use it.
     if (matches(before, ops.own)) await confirmed(ops.clearPointers);
     return failed(
       rejection ?? "Nango credential verification failed: the readback value did not match the saved credential.",
@@ -129,9 +128,7 @@ export async function saveKey<T>(
   try {
     return await ops.writeSettings();
   } catch {
-    throw new ConnectionChangeError(withoutKey(
-      `The ${name} key is saved and in use, but the settings could not be written.`, key,
-    ));
+    throw settingsNotWritten(name);
   }
 }
 

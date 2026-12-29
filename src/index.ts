@@ -212,7 +212,7 @@ export function getAnthropicAPIStatus() {
   };
 }
 
-export { ConnectionChangeError } from "./connection-changes";
+export { ConnectionChangeError, settingsNotWritten } from "./connection-changes";
 
 function connection() {
   const { nango } = getAnthropicDeps();
