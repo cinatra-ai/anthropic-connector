@@ -1,4 +1,5 @@
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
+import { disconnect, saveKey } from "./connection-changes";
 import { getAnthropicDeps } from "./deps";
 import { DECLARED_DEFAULT_CLAUDE_MODEL } from "./model-rules";
 
@@ -211,88 +212,46 @@ export function getAnthropicAPIStatus() {
   };
 }
 
-export async function saveAnthropicAPISettings(input: {
-  apiKey?: string;
-}) {
-  const deps = getAnthropicDeps();
-  const trimmedInput = input.apiKey?.trim() ?? "";
+export { ConnectionChangeError } from "./connection-changes";
 
-  // "Leave blank to keep the currently saved key": a vaulted credential is
-  // never reloaded into local settings, so a blank re-submit must no-op cleanly
-  // when a saved Nango pointer exists rather than throw. With no saved pointer
-  // and no typed key, there is nothing to keep — require one.
-  if (!trimmedInput) {
-    if (deps.nango.getPrimarySavedConnection("claude")) {
-      return getAnthropicAPISettings();
-    }
-    throw new Error("Enter an Anthropic API key to continue.");
-  }
+function connection() {
+  const { nango } = getAnthropicDeps();
+  const own = {
+    providerConfigKey: nango.providerConfigKeys.claude,
+    connectionId: nango.connectionIds.claude,
+  };
+  return {
+    own,
+    readPointer: () => nango.getPrimarySavedConnection("claude"),
+    setup: () => nango.ensureIntegration({
+      provider: "anthropic",
+      providerConfigKey: own.providerConfigKey,
+      displayName: "Cinatra Anthropic",
+    }),
+    // Import WITHOUT `connectorKey` so the cinatra-side pointer is NOT
+    // auto-written before verification.
+    importKey: (apiKey: string) => nango.importConnection({
+      ...own,
+      credentials: { type: "API_KEY", apiKey },
+      // REQUIRED by Nango's `anthropic` template (see
+      // ANTHROPIC_NANGO_API_VERSION): without it the import's own credential
+      // verification sends an empty `anthropic-version` header and Nango rejects
+      // a valid key with `connection_test_failed`.
+      connectionConfig: { version: ANTHROPIC_NANGO_API_VERSION },
+    }),
+    // A cached key cannot verify an import that overwrote the same copy.
+    readKey: async () => extractApiKey(await nango.getCredentials(
+      own.providerConfigKey, own.connectionId, { forceRefresh: true },
+    )),
+    // ONLY on a verified match save the pointer with `{ multiple: false }`.
+    writePointer: () => nango.saveConnectionRecord("claude", { ...own, metadata: {} }, { multiple: false }),
+    clearPointers: () => nango.clearConnectionRecords("claude"),
+    deleteCopy: (copy: typeof own) => nango.deleteConnection(copy.providerConfigKey, copy.connectionId),
+    clearSettings: () => writeSettings({}),
+  };
+}
 
-  if (!deps.nango.isConfigured()) {
-    throw new Error("Configure the connection service first so Anthropic API requests can authenticate.");
-  }
-
-  const providerConfigKey = deps.nango.providerConfigKeys.claude;
-  const connectionId = deps.nango.connectionIds.claude;
-
-  await deps.nango.ensureIntegration({
-    provider: "anthropic",
-    providerConfigKey,
-    displayName: "Cinatra Anthropic",
-  });
-
-  // Readback-safe order (mirrors gemini/apify):
-  //   1. import WITHOUT `connectorKey` so the cinatra-side pointer is NOT
-  //      auto-written before verification.
-  //   2. forceRefresh readback + extract + compare against the trimmed input.
-  //      Any failure here — a value MISMATCH or a read ERROR — is treated as
-  //      unverified.
-  //   3. On failure, ROLL BACK fail-closed: the import already MUTATED the
-  //      credential at the deterministic (providerConfigKey, connectionId), so a
-  //      pre-existing saved pointer (a key rotation) would otherwise keep that
-  //      unverified credential reachable through the pointer-gated read. Attempt
-  //      BOTH cleanups regardless of each other's outcome (allSettled) —
-  //      deleting the connection OR dropping the pointer each makes the
-  //      credential unreachable, so one rejecting must not skip the other — then
-  //      ALWAYS throw a generic error (no token in the message); never proceed.
-  //   4. ONLY on a verified match save the pointer with `{ multiple: false }`.
-  await deps.nango.importConnection({
-    providerConfigKey,
-    connectionId,
-    credentials: { type: "API_KEY", apiKey: trimmedInput },
-    // REQUIRED by Nango's `anthropic` template (see
-    // ANTHROPIC_NANGO_API_VERSION): without it the import's own credential
-    // verification sends an empty `anthropic-version` header and Nango rejects
-    // a valid key with `connection_test_failed`.
-    connectionConfig: { version: ANTHROPIC_NANGO_API_VERSION },
-  });
-
-  let readbackKey: string | null = null;
-  try {
-    const readback = await deps.nango.getCredentials(providerConfigKey, connectionId, {
-      forceRefresh: true,
-    });
-    readbackKey = extractApiKey(readback);
-  } catch {
-    readbackKey = null;
-  }
-
-  if (readbackKey !== trimmedInput) {
-    await Promise.allSettled([
-      deps.nango.deleteConnection(providerConfigKey, connectionId),
-      deps.nango.clearConnectionRecords("claude"),
-    ]);
-    throw new Error(
-      "Nango credential verification failed: the readback value did not match the saved credential.",
-    );
-  }
-
-  await deps.nango.saveConnectionRecord(
-    "claude",
-    { connectionId, providerConfigKey, metadata: {} },
-    { multiple: false },
-  );
-
+function settingsAfterSave() {
   const nextSettings: AnthropicAPISettings = {
     ...readSettings(),
     lastSavedAt: new Date().toISOString(),
@@ -301,18 +260,22 @@ export async function saveAnthropicAPISettings(input: {
   return nextSettings;
 }
 
+export async function saveAnthropicAPISettings(input: { apiKey?: string }) {
+  const { nango } = getAnthropicDeps();
+  const key = input.apiKey?.trim() ?? "";
+  // The form promises "Leave blank to keep the currently saved key."
+  if (!key) {
+    if (nango.getPrimarySavedConnection("claude")) return getAnthropicAPISettings();
+    throw new Error("Enter an Anthropic API key to continue.");
+  }
+  if (!nango.isConfigured()) {
+    throw new Error("Configure the connection service first so Anthropic API requests can authenticate.");
+  }
+  return saveKey("Anthropic", key, { ...connection(), writeSettings: settingsAfterSave });
+}
+
 export async function clearAnthropicAPISettings() {
-  const deps = getAnthropicDeps();
-  const savedConnection = deps.nango.getPrimarySavedConnection("claude");
-
-  // First, so that a failed deletion below still ends the settings.
-  writeSettings({});
-
-  await deps.nango.deleteConnection(
-    savedConnection?.providerConfigKey ?? deps.nango.providerConfigKeys.claude,
-    savedConnection?.connectionId ?? deps.nango.connectionIds.claude,
-  );
-  await deps.nango.clearConnectionRecords("claude");
+  await disconnect("Anthropic", connection());
 }
 
 // ---------------------------------------------------------------------------
