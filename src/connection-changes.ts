@@ -95,7 +95,9 @@ export async function saveKey<T>(
   if (readback !== key) {
     // Nothing proves that this save wrote the stored key, so it stays: it can be an older one.
     if (rejection !== undefined) {
-      if (readback) return failed(rejection);
+      // The service can still store the new key after this reading, so do not say that nothing changed.
+      // The pointer stays: a failed import must not end a working connection.
+      if (readback) return failed(rejection, true, unknown);
       // No key and an unreadable one give the same answer: claim nothing about a copy.
       if (!matches(before, ops.own)) {
         return fail(rejection, before ? "The earlier connection was not changed." : "");

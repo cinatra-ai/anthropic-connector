@@ -61,6 +61,7 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
       importNangoConnection: async (input: Copy & { credentials: { apiKey: string } }) => {
         calls.push("import");
         if (fail("import")) throw new Error("Import refused " + key);
+        if (fail("lateImport")) throw Object.assign(new Error(key), { status: 408 });
         if (fail("refusedKey")) {
           throw Object.assign(new Error("Import refused " + input.credentials.apiKey), { status: 400 });
         }
@@ -74,6 +75,8 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
         if (opts?.forceRefresh) {
           calls.push("read");
           if (fail("read")) throw new Error(key);
+          // The service carries out the import after it has answered this reading.
+          if (fail("lateImport")) keys[id(own)] = key;
           if (fail("wrong")) return "different";
         }
         return value;
@@ -81,8 +84,13 @@ function service(pointer: Copy | null, faults = "", stored: Record<string, strin
       saveNangoConnectionRecord: async (_: string, { providerConfigKey, connectionId }: Copy) => {
         calls.push("pointer");
         unreadable = fail("unknown");
-        if (fail("wipedPointer")) pointer = null;
-        if (unreadable || fail("pointer") || fail("wipedPointer")) throw new Error(key);
+        // The pointer is one stored value, so a failed write leaves it as it was. Only the
+        // disconnect of another person removes it meanwhile, with the other copy it names.
+        if (fail("disconnected")) {
+          if (pointer && id(pointer) !== id(own)) delete keys[id(pointer)];
+          pointer = null;
+        }
+        if (unreadable || fail("pointer") || fail("disconnected")) throw new Error(key);
         pointer = { providerConfigKey, connectionId };
         if (fail("lostPointer")) throw new Error(key);
       },
@@ -149,7 +157,7 @@ const success: Outcome = [own, fresh, saved, key];
 const replaced: Outcome = [own, both, saved, key];
 const importFailed: Row = ["import",
   [null, none, initial, null, refused.trim()],
-  [own, old, initial, "old", refused + unchanged],
+  [own, old, initial, "old", refused + unknown],
   [other, legacy, initial, "old", kept]];
 // The copy stays: another save can have written it meanwhile.
 const pointerFailed: [Outcome, Outcome, Outcome] = [
@@ -186,6 +194,7 @@ const saves: Row[] = [
   ["refusedKey", ...refusedKey],
   ["refusedKey read", ...refusedKey],
   ["lostImport", success, success, replaced],
+  ["lateImport", lostUnread[0], [own, fresh, initial, key, lost + unknown], lostUnread[1]],
   ["timedOutImport", success, success, replaced],
   ["brokenImport", success, success, replaced],
   // The new key may be the one that is stored: nothing may use it, and the answer must not call it the old one.
@@ -194,7 +203,7 @@ const saves: Row[] = [
   ["lostImport read lostClear", lostUnread[0], [null, fresh, initial, null, lost + leftover], lostUnread[1]],
   ["pointer", ...pointerFailed],
   ["lostImport pointer", ...pointerFailed],
-  ["wipedPointer", pointerFailed[0], pointerFailed[0], [null, both, initial, null, store + leftover]],
+  ["disconnected", pointerFailed[0], pointerFailed[0], pointerFailed[0]],
   ["lostPointer", success, success, replaced],
   ["unknown", ...unreadable],
   ["settings", [own, fresh, initial, key, settingsError], [own, fresh, initial, key, settingsError],
@@ -280,8 +289,10 @@ for (const [index, before] of [null, own, other].entries()) {
 describe("a stored key without a pointer", () => {
   const older = { [id(own)]: "older" };
   it.each([
-    ["import", null, older, refused + nothing],
-    ["import", other, { ...legacy, ...older }, refused + unchanged],
+    ["import", null, older, refused + leftover],
+    ["import", other, { ...legacy, ...older }, refused + unused],
+    ["lateImport", null, fresh, lost + leftover],
+    ["lateImport", other, both, lost + unused],
     ["import read", null, older, refused.trim()],
     ["lostImport read", null, fresh, lost.trim()],
     ["lostImport read", other, both, lost + "The earlier connection was not changed."],
@@ -296,7 +307,7 @@ describe("a stored key without a pointer", () => {
     expect(host.strict).not.toHaveBeenCalled();
   });
 
-  it.each([null, other])("keeps the same key when the import is refused and the pointer fails", async (before) => {
+  it.each([null, other])("keeps the same key when the import fails and the pointer cannot be written", async (before) => {
     const host = service(before, "import pointer", fresh);
     await check(save(), host.state, before
       ? [other, both, initial, "old", store + unused]
