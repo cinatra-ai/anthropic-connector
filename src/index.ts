@@ -1,4 +1,5 @@
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
+import { disconnect } from "./connection-changes";
 import { getAnthropicDeps } from "./deps";
 import { DECLARED_DEFAULT_CLAUDE_MODEL } from "./model-rules";
 
@@ -301,18 +302,17 @@ export async function saveAnthropicAPISettings(input: {
   return nextSettings;
 }
 
+export { ConnectionChangeError } from "./connection-changes";
+
 export async function clearAnthropicAPISettings() {
-  const deps = getAnthropicDeps();
-  const savedConnection = deps.nango.getPrimarySavedConnection("claude");
-
-  // First, so that a failed deletion below still ends the settings.
-  writeSettings({});
-
-  await deps.nango.deleteConnection(
-    savedConnection?.providerConfigKey ?? deps.nango.providerConfigKeys.claude,
-    savedConnection?.connectionId ?? deps.nango.connectionIds.claude,
-  );
-  await deps.nango.clearConnectionRecords("claude");
+  const { nango } = getAnthropicDeps();
+  await disconnect("Anthropic", {
+    own: { providerConfigKey: nango.providerConfigKeys.claude, connectionId: nango.connectionIds.claude },
+    readPointer: () => nango.getPrimarySavedConnection("claude"),
+    clearPointers: () => nango.clearConnectionRecords("claude"),
+    deleteCopy: (copy) => nango.deleteConnectionStrict(copy.providerConfigKey, copy.connectionId),
+    clearSettings: () => writeSettings({}),
+  });
 }
 
 // ---------------------------------------------------------------------------

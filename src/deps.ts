@@ -76,6 +76,8 @@ export interface AnthropicNangoCapability {
   ): Promise<unknown>;
   /** Delete the Nango connection (scrubs stored credentials). */
   deleteConnection(providerConfigKey: string, connectionId: string): Promise<unknown>;
+  /** For a disconnect: rejects when the deletion is not confirmed. */
+  deleteConnectionStrict(providerConfigKey: string, connectionId: string): Promise<unknown>;
   /** Clear the cinatra-side pointer rows for this connector. */
   clearConnectionRecords(connectorKey: "claude"): Promise<unknown>;
   /** Provider-config-key bag — only this connector's slug is exposed. */

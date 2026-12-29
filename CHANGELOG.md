@@ -5,6 +5,7 @@ All notable changes to this connector are documented here. The format follows
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
+- Fixed: an Anthropic disconnect that fails says what is stored now, also when the key's deletion cannot be confirmed.
 - Added: the connector takes the host's tool `web_fetch`, which opens a web page at a given address, and states so with `webFetch`. It is sent as Anthropic's own `web_fetch` tool. `web_search` stays as it was.
 - Fixed: a stream reports tools run by Anthropic through MCP, with their server label and full result, when the result arrives.
 - Changed: For calls and batches, the connector moves limits Anthropic refuses into descriptions, moving whole rules or relaxing `oneOf` where needed to keep every valid answer. If the schema uses unsupported references, identifiers, anchors or unevaluated keywords, exceeds 64 levels or 10,000 schema visits, or cannot be read, the connector sends it unchanged and Anthropic reports its own error if it refuses the schema.
