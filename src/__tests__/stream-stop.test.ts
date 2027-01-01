@@ -1,71 +1,90 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../telemetry", () => ({ writeAnthropicLogFile: vi.fn(async () => {}) }));
 
+import { writeAnthropicLogFile } from "../telemetry";
 import { createAnthropicProviderAdapter } from "../adapter/anthropic-adapter";
 
 /**
- * A stop while the provider streams (cinatra-ai/cinatra#7836). The SDK is the real one;
- * only the network is replaced, and it breaks off like a real one when it is aborted.
+ * A stop while the provider streams (cinatra-ai/cinatra#7836), one group for each sentence of
+ * the rule in `../adapter/stream-stop.ts`. The SDK is the real one; only the network is
+ * replaced, and it breaks off like a real one when it is aborted.
  */
-let push: (...events: Array<{ type: string } & Record<string, unknown>>) => void;
+type Event = { type: string } & Record<string, unknown>;
+/** Sends events in one packet. */
+let push: (...events: Event[]) => void;
 /** The provider ends this response by itself. */
-let complete: () => void;
+let close: () => void;
+/** The connection breaks. */
 let drop: () => void;
-let closed = false;
-let requests = 0;
+let aborted = false;
+/** The bodies of the requests. */
+let requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+let index = 0;
 
+beforeEach(() => {
+  vi.mocked(writeAnthropicLogFile).mockClear();
+  aborted = false;
+  requests = [];
+});
 afterEach(() => vi.unstubAllGlobals());
 
-async function answer(caller = new AbortController()) {
-  closed = false;
-  requests = 0;
+/** Starts an answer and records what the caller gets, in its order. */
+function start(signal?: AbortSignal, on: { text?: (text: string) => void; tool?: (name: string) => void } = {}) {
   vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
-    requests += 1;
     if (init?.signal?.aborted) throw init.signal.reason;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
-        push = (...events) => {
-          if (closed) return;
-          // One push is one packet.
+        push = (...events) =>
           controller.enqueue(new TextEncoder().encode(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")));
-        };
-        complete = () => controller.close();
+        close = () => controller.close();
         drop = () => controller.error(new Error("the connection broke"));
         init?.signal?.addEventListener("abort", () => {
-          closed = true;
+          aborted = true;
           controller.error(init.signal!.reason);
         });
       },
     });
+    index = 0;
+    requests.push(JSON.parse(String(init?.body)));
     return new Response(body, { headers: { "content-type": "text/event-stream" } });
   }));
   const seen: string[] = [];
-  const onError = vi.fn();
-  const steps: string[] = [];
-  const runHostTool = vi.fn(async () => "ran");
-  index = 0;
-  const adapter = createAnthropicProviderAdapter({ apiKey: "test-only", mcpMode: "native" });
-  const finished = adapter.stream({
+  const hostTool = (name: string) => ({
+    name,
+    description: "d",
+    parameters: { type: "object", properties: {} },
+    execute: async () => {
+      on.tool?.(name);
+      return `${name} ran`;
+    },
+  });
+  const finished = createAnthropicProviderAdapter({ apiKey: "test-only", mcpMode: "native" }).stream({
     system: "s",
     messages: [{ role: "user", content: "p" }],
-    tools: [{ type: "mcp", serverLabel: "lab", serverUrl: "https://lab.invalid/mcp", headers: {} },
-      { name: "host_tool", description: "d", parameters: { type: "object", properties: {} }, execute: runHostTool }] as never,
-    signal: caller.signal,
-    onTextDelta: (delta) => void seen.push(delta),
-    onToolCall: (call) => void seen.push(`call ${call.name}`),
-    onToolResult: (output) => void seen.push(`result ${output.result}`),
-    onStepStart: (step) => { seen.push("step"); steps.push(`start ${step}`); },
-    onStepEnd: (step) => void steps.push(`end ${step}`),
-    onError,
+    tools: [{ type: "mcp", serverLabel: "lab", serverUrl: "https://lab.invalid/mcp", headers: {} }, hostTool("first"), hostTool("second")] as never,
+    signal,
+    onTextDelta: (text) => { seen.push(`text ${text}`); on.text?.(text); },
+    onToolCall: (call) => void seen.push(`call ${call.name} ${JSON.stringify(call.arguments)}`),
+    onToolResult: (output) => void seen.push(`result ${output.name} ${output.result}`),
+    onStepStart: (step) => void seen.push(`start ${step}`),
+    onStepEnd: (step) => void seen.push(`end ${step}`),
+    onUsageData: (usage) => void seen.push(`usage ${usage.inputTokens}`),
+    onError: () => void seen.push("error"),
   });
-  return { caller, seen, steps, onError, runHostTool, finished };
+  return { seen, finished };
 }
+/** Waits for a request of the adapter. */
+const request = (count: number) => vi.waitFor(() => expect(requests).toHaveLength(count));
+/** The adapter ends the answer by itself, and soon. */
+const ended = async (finished: Promise<void>) => {
+  const late = new Promise((resolve) => setTimeout(resolve, 1000, "still streams"));
+  expect(await Promise.race([finished.then(() => "ended"), late])).toBe("ended");
+};
 /** Lets what was sent arrive. */
 const arrive = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-let index = 0;
-const block = (content_block: Record<string, unknown>, ...deltas: unknown[]) => {
+const block = (content_block: Record<string, unknown>, ...deltas: unknown[]): Event[] => {
   const at = index++;
   return [
     { type: "content_block_start", index: at, content_block },
@@ -73,226 +92,264 @@ const block = (content_block: Record<string, unknown>, ...deltas: unknown[]) => 
     { type: "content_block_stop", index: at },
   ];
 };
-const START = [{
+const START: Event[] = [{
   type: "message_start",
-  message: { id: "m", type: "message", role: "assistant", model: "x", content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } },
+  message: { id: "m", type: "message", role: "assistant", model: "x", content: [], stop_reason: null, usage: { input_tokens: 7, output_tokens: 1 } },
 }];
-const END = (stop_reason: string) => [
+const END = (stop_reason: string): Event[] => [
   { type: "message_delta", delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 1 } },
   { type: "message_stop" },
 ];
-const PAUSE = END("pause_turn");
 const TEXT = (text: string) => block({ type: "text", text: "" }, { type: "text_delta", text });
-const BEGIN = (id: string, name: string) => block({ type: "mcp_tool_use", id, name, server_name: "lab", input: {} });
-/** The model still writes the call's arguments. */
-const WRITE = (id: string, name: string) =>
-  block({ type: "mcp_tool_use", id, name, server_name: "lab", input: {} }, { type: "input_json_delta", partial_json: "{" }).slice(0, -1);
-const FINISH = (id: string, _name: string, output: string) =>
+const THINKING = () => block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking: "why" });
+/** The arguments are complete. */
+const BEGIN = (id: string) =>
+  block({ type: "mcp_tool_use", id, name: `tool_${id}`, server_name: "lab", input: {} }, { type: "input_json_delta", partial_json: "{}" });
+/** The model still writes the call's arguments; `WRITTEN` ends them. */
+const WRITE = (id: string) => BEGIN(id).slice(0, -1);
+const WRITTEN = (): Event[] => [{ type: "content_block_stop", index: index - 1 }];
+const FINISH = (id: string, output: string) =>
   block({ type: "mcp_tool_result", tool_use_id: id, is_error: false, content: [{ type: "text", text: output }] });
+const HOST_CALL = (name: string) => block({ type: "tool_use", id: name, name, input: {} }, { type: "input_json_delta", partial_json: "{}" });
 
-it("a stop ends the stream at once when no tool runs", async () => {
-  const { caller, seen, onError, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...TEXT("Hello"));
-  await vi.waitFor(() => expect(seen).toContain("Hello"));
-  caller.abort();
-  await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", "Hello"]);
-  expect(onError).toHaveBeenCalledTimes(1);
+describe("after a stop nothing more of the answer goes to the caller", () => {
+  it.each(["tool_use", "pause_turn", "end_turn"])("no text, no thinking, no end of the step and no tool of the caller, also from the packet with the last result: %s", async (reason) => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...TEXT("before"), ...BEGIN("a"));
+    await arrive();
+    caller.abort();
+    push(...TEXT("while the call runs"));
+    await arrive();
+    push(...FINISH("a", "one"), ...THINKING(), ...TEXT("beside the result"), ...(reason === "tool_use" ? HOST_CALL("first") : []), ...END(reason));
+    close();
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "text before", "call tool_a {}", "result tool_a one", "usage 7", "error"]);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("no text of the same packet after the word at which the caller stopped", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal, { text: () => caller.abort() });
+    await request(1);
+    push(...START, ...TEXT("one"), ...TEXT("two"));
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "text one", "error"]);
+  });
+
+  it("a tool of the caller that runs is finished; the next one and the next step do not start", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal, { tool: () => caller.abort() });
+    await request(1);
+    push(...START, ...HOST_CALL("first"), ...HOST_CALL("second"), ...END("tool_use"));
+    close();
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "end 1", "call first {}", 'result first "first ran"', "usage 7", "error"]);
+    expect(requests).toHaveLength(1);
+  });
 });
 
-it("a tool that the provider runs is finished and reported, and then the connection is closed", async () => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  await arrive();
-  expect(closed).toBe(false);
-  push(...FINISH("a", "change_schedule", "changed"));
-  await finished;
-  // Nothing more is asked of the provider. What it does without a connection is not shown here.
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
-  expect(requests).toBe(1);
+describe("a call whose arguments were complete before the stop is waited for, and its result is reported once", () => {
+  it.each([["a", "b"], ["b", "a"]])("of two calls, %s ends first and then %s", async (first, second) => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"), ...BEGIN("b"));
+    await arrive();
+    caller.abort();
+    push(...FINISH(first, "one"));
+    await arrive();
+    expect(aborted).toBe(false);
+    push(...FINISH(second, "two"));
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", `call tool_${first} {}`, `result tool_${first} one`, `call tool_${second} {}`, `result tool_${second} two`, "error"]);
+  });
+
+  it("two calls that end in one packet", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"), ...BEGIN("b"));
+    await arrive();
+    caller.abort();
+    push(...FINISH("b", "two"), ...FINISH("a", "one"));
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "call tool_b {}", "result tool_b two", "call tool_a {}", "result tool_a one", "error"]);
+  });
+
+  it("a result of a further call that stands in the packet with the last result is reported too", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"));
+    await arrive();
+    caller.abort();
+    await arrive();
+    push(...FINISH("a", "one"), ...BEGIN("c"), ...FINISH("c", "three"));
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", "call tool_a {}", "result tool_a one", "call tool_c {}", "result tool_c three", "error"]);
+  });
+
+  it("a call that arrived in one packet with the word at which the caller stopped", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal, { text: () => caller.abort() });
+    await request(1);
+    push(...START, ...TEXT("stop here"), ...BEGIN("a"));
+    await arrive();
+    expect(aborted).toBe(false);
+    push(...FINISH("a", "one"));
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "text stop here", "call tool_a {}", "result tool_a one", "error"]);
+  });
+
+  it("a call that gets its result only in the next step", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"), ...BEGIN("b"));
+    await arrive();
+    caller.abort();
+    push(...FINISH("b", "two"), ...END("pause_turn"));
+    close();
+    await request(2);
+    await arrive();
+    expect(aborted).toBe(false);
+    push(...START, ...TEXT("beside the result"), ...FINISH("a", "one"), ...TEXT("after it"));
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", "call tool_b {}", "result tool_b two", "call tool_a {}", "result tool_a one", "error"]);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("a call that gets its result only in the next step, beside tools of the caller that do not start", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"));
+    await arrive();
+    caller.abort();
+    push(...HOST_CALL("first"), ...HOST_CALL("second"), ...END("tool_use"));
+    close();
+    await request(2);
+    // Anthropic asks for a result of each call of the caller's tools before it goes on.
+    expect(requests[1]!.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "first", is_error: true }, { type: "tool_result", tool_use_id: "second", is_error: true }],
+    });
+    push(...START, ...FINISH("a", "one"), ...END("end_turn"));
+    close();
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "call tool_a {}", "result tool_a one", "usage 7", "error"]);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("a call that gets its result only in the next step, when the stop comes while a tool of the caller runs", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal, { tool: () => caller.abort() });
+    await request(1);
+    push(...START, ...BEGIN("a"), ...HOST_CALL("first"), ...HOST_CALL("second"), ...END("tool_use"));
+    close();
+    await request(2);
+    expect(requests[1]!.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "first", content: '"first ran"' }, { type: "tool_result", tool_use_id: "second", is_error: true }],
+    });
+    push(...START, ...FINISH("a", "one"));
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", "end 1", "call first {}", 'result first "first ran"', "call tool_a {}", "result tool_a one", "error"]);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("the first of two calls, when the connection breaks before the second one ends", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"), ...BEGIN("b"));
+    await arrive();
+    caller.abort();
+    push(...TEXT("meanwhile"), ...FINISH("a", "one"));
+    await arrive();
+    drop();
+    await ended(finished);
+    expect(seen).toEqual(["start 1", "call tool_a {}", "result tool_a one", "error"]);
+    expect(requests).toHaveLength(1);
+  });
 });
 
-it("a call that arrives in one packet with the last result has begun: it is finished and reported too", async () => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...FINISH("a", "change_schedule", "changed"), ...BEGIN("b", "send_mail"));
-  await arrive();
-  expect(closed).toBe(false);
-  push(...FINISH("b", "send_mail", "sent"));
-  await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", "call change_schedule", "result changed", "call send_mail", "result sent"]);
+describe("when no such call is open the stream ends and no further request goes out", () => {
+  it("at once, when no call runs", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...TEXT("before"));
+    await arrive();
+    caller.abort();
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", "text before", "error"]);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("at once, when the arguments of a call are not complete", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...WRITE("a"));
+    await arrive();
+    caller.abort();
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", "error"]);
+  });
+
+  it("with the last result, also beside a call whose arguments were complete only after the stop", async () => {
+    const caller = new AbortController();
+    const { seen, finished } = start(caller.signal);
+    await request(1);
+    push(...START, ...BEGIN("a"), ...WRITE("b"));
+    await arrive();
+    caller.abort();
+    await arrive();
+    push(...WRITTEN());
+    await arrive();
+    expect(aborted).toBe(false);
+    push(...FINISH("a", "one"), ...BEGIN("c"));
+    await ended(finished);
+    expect(aborted).toBe(true);
+    expect(seen).toEqual(["start 1", "call tool_a {}", "result tool_a one", "error"]);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("before the first request, when the stop came before it", async () => {
+    const { seen, finished } = start(AbortSignal.abort());
+    await ended(finished);
+    expect(seen).toEqual(["error"]);
+    expect(requests).toHaveLength(0);
+    expect(writeAnthropicLogFile).not.toHaveBeenCalled();
+  });
 });
 
-it("a call that arrives complete in one packet with the last result is reported too", async () => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...FINISH("a", "change_schedule", "changed"), ...BEGIN("b", "send_mail"), ...FINISH("b", "send_mail", "sent"));
+it.each([["no signal", undefined], ["a signal that is not used", new AbortController().signal]])("without a stop the caller gets the whole answer: %s", async (_name, signal) => {
+  const { seen, finished } = start(signal);
+  await request(1);
+  push(...START, ...TEXT("Hello"), ...BEGIN("a"), ...FINISH("a", "one"), ...BEGIN("b"), ...HOST_CALL("first"), ...HOST_CALL("second"), ...END("tool_use"));
+  close();
+  await request(2);
+  push(...START, ...FINISH("b", "two"), ...TEXT("More"), ...END("pause_turn"));
+  close();
+  await request(3);
+  push(...START, ...TEXT("Done"), ...END("end_turn"));
+  close();
   await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", "call change_schedule", "result changed", "call send_mail", "result sent"]);
-});
-
-it("a call that is open when its step ends gets its result in the next step, which is not announced after a stop", async () => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...PAUSE);
-  complete();
-  await vi.waitFor(() => expect(requests).toBe(2));
-  await arrive();
-  expect(closed).toBe(false);
-  index = 0;
-  push(...START, ...FINISH("a", "change_schedule", "changed"));
-  await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
-  expect(requests).toBe(2);
-});
-
-it.each([["end_turn"], ["pause_turn"]])("the step that only brings an open call's result has no start and no end, also when it is complete before the stop can end it: %s", async (reason) => {
-  const { caller, seen, steps, onError, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...PAUSE);
-  complete();
-  await vi.waitFor(() => expect(requests).toBe(2));
-  await arrive();
-  index = 0;
-  push(...START, ...FINISH("a", "change_schedule", "changed"), ...TEXT("Done"), ...END(reason));
-  complete();
-  await finished;
-  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
-  expect(steps).toEqual(["start 1", "end 1"]);
-  expect(onError).toHaveBeenCalledTimes(1);
-  expect(requests).toBe(2);
-});
-
-it.each(["pause_turn", "end_turn", "tool_use"])("a response that is complete before a stop can end it reports its calls and nothing else: %s", async (reason) => {
-  const { caller, seen, steps, onError, runHostTool, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...FINISH("a", "change_schedule", "changed"),
-    ...(reason === "tool_use" ? block({ type: "tool_use", id: "t", name: "host_tool", input: {} }) : TEXT("Done")), ...END(reason));
-  complete();
-  await finished;
-  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
-  expect(steps).toEqual(["start 1", "end 1"]);
-  expect(runHostTool).not.toHaveBeenCalled();
-  expect(onError).toHaveBeenCalledTimes(1);
-  expect(requests).toBe(1);
-});
-
-it("a call that is open beside a call of the caller's tool gets no further request: the tool does not run any more", async () => {
-  const { caller, seen, onError, runHostTool, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...block({ type: "tool_use", id: "t", name: "host_tool", input: {} }), ...END("tool_use"));
-  complete();
-  await finished;
-  expect(seen).toEqual(["step"]);
-  expect(runHostTool).not.toHaveBeenCalled();
-  expect(onError).toHaveBeenCalledTimes(1);
-  expect(requests).toBe(1);
-});
-
-it("no answer text goes out after a stop, neither while a tool runs nor beside its result", async () => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...TEXT("Before"), ...BEGIN("a", "change_schedule"));
-  await arrive();
-  caller.abort();
-  push(...TEXT("meanwhile"));
-  await arrive();
-  expect(closed).toBe(false);
-  push(...FINISH("a", "change_schedule", "changed"), ...TEXT("Done"));
-  await finished;
-  expect(seen).toEqual(["step", "Before", "call change_schedule", "result changed"]);
-});
-
-it("a call that was finished is reported when the connection breaks after a stop while another one runs", async () => {
-  const { caller, seen, onError, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "read_one"), ...BEGIN("b", "read_two"));
-  await arrive();
-  caller.abort();
-  push(...FINISH("a", "read_one", "one"));
-  await arrive();
-  drop();
-  await finished;
-  expect(seen).toEqual(["step", "call read_one", "result one"]);
-  expect(onError).toHaveBeenCalledTimes(1);
-  expect(requests).toBe(1);
-});
-
-it.each([[["a", "one"], ["b", "two"]], [["b", "two"], ["a", "one"]]])("of two tools that run at the same time both are finished, %j first", async (...ends) => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "read_a"), ...BEGIN("b", "read_b"));
-  await arrive();
-  caller.abort();
-  const [[first, one], [second, two]] = ends;
-  push(...FINISH(first!, `read_${first}`, one!));
-  await arrive();
-  expect(closed).toBe(false);
-  push(...FINISH(second!, `read_${second}`, two!));
-  await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", `call read_${first}`, `result ${one}`, `call read_${second}`, `result ${two}`]);
-});
-
-it("a call whose arguments are still being written does not start any more", async () => {
-  const { caller, seen, onError, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...WRITE("a", "send_mail"));
-  await arrive();
-  caller.abort();
-  await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step"]);
-  expect(onError).toHaveBeenCalledTimes(1);
-});
-
-it("a running call is finished, and one whose arguments are still being written does not start any more", async () => {
-  const { caller, seen, finished } = await answer();
-  await vi.waitFor(() => expect(requests).toBe(1));
-  push(...START, ...BEGIN("a", "change_schedule"), ...WRITE("b", "send_mail"));
-  await arrive();
-  caller.abort();
-  await arrive();
-  expect(closed).toBe(false);
-  push(...FINISH("a", "change_schedule", "changed"));
-  await finished;
-  expect(closed).toBe(true);
-  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
-  expect(requests).toBe(1);
-});
-
-it("a stop that came before the request ends it too", async () => {
-  const caller = new AbortController();
-  caller.abort();
-  const { seen, onError, finished } = await answer(caller);
-  await finished;
-  expect(seen).toEqual(["step"]);
-  expect(onError).toHaveBeenCalledTimes(1);
+  expect(seen).toEqual([
+    "start 1", "text Hello", "call tool_a {}", "result tool_a one", "end 1",
+    "call first {}", 'result first "first ran"', "call second {}", 'result second "second ran"',
+    "start 2", "call tool_b {}", "result tool_b two", "text More", "end 2",
+    "start 3", "text Done", "end 3", "usage 7",
+  ]);
+  expect(aborted).toBe(false);
 });

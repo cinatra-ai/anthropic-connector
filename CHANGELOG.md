@@ -5,7 +5,7 @@ All notable changes to this connector are documented here. The format follows
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
-- Fixed: a stop ends the answer while it streams. A tool that Anthropic runs through MCP is finished and reported first. Its result can come in the next step.
+- Fixed: a stop ends the answer while it streams. A tool that Anthropic runs through MCP, and whose arguments were complete before the stop, is finished and reported first, also when its result comes only in the next step. Nothing else of the answer follows.
 - Fixed: an Anthropic disconnect that fails says what is stored now, also when the key's deletion cannot be confirmed.
 - Added: the connector takes the host's tool `web_fetch`, which opens a web page at a given address, and states so with `webFetch`. It is sent as Anthropic's own `web_fetch` tool. `web_search` stays as it was.
 - Fixed: a stream reports tools run by Anthropic through MCP, with their server label and full result, when the result arrives.
