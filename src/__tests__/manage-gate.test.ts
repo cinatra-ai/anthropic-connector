@@ -63,7 +63,7 @@ function registeredHandler(actionId: string, guard: Guard): Handler {
       importNangoConnection: async () => ({}),
       getNangoCredentials: async () => ({ apiKey: API_KEY }),
       saveNangoConnectionRecord: async () => ({}),
-      deleteNangoConnection: async () => ({}),
+      deleteNangoConnectionStrict: async () => ({}),
       clearNangoConnectionRecords: async () => ({}),
       providerConfigKeys: { claude: "claude-config" },
       connectionIds: { claude: "claude-connection" },
@@ -123,7 +123,7 @@ const WRITE_ACTIONS = [
     actionId: "clearConnection",
     submitted: "nothing",
     input: {},
-    writes: ["config.write", "nango.deleteNangoConnection"],
+    writes: ["config.write", "nango.deleteNangoConnectionStrict"],
   },
 ];
 
