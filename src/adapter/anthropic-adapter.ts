@@ -40,6 +40,7 @@ import {
 } from "./adapter-floor";
 import { writeAnthropicLogFile } from "../telemetry";
 import { guardExits, withoutKey } from "../without-key";
+import { answerUntilStop, stoppedError, streamStop } from "./stream-stop";
 import { listModels } from "../latest-model";
 import { DECLARED_DEFAULT_CLAUDE_MODEL, effortFor, outputLimitFor } from "../model-rules";
 import { allText, jsonText } from "./answer-text";
@@ -538,6 +539,13 @@ function ending(message: unknown, inFormat = false): { status: string; incomplet
   return reason && (!REGULAR_STOP_REASONS.includes(reason) || (inFormat && reason === "tool_use"))
     ? { status: "incomplete", incompleteReason: reason }
     : { status: "completed", incompleteReason: null };
+}
+
+/** Anthropic asks for a result of each call before it goes on. This one is for a tool of
+ *  the caller that did not start, because the answer was stopped. */
+function notStarted(toolUseId: string): ContentBlockParam {
+  const error = "The answer was stopped. This tool did not run.";
+  return { type: "tool_result", tool_use_id: toolUseId, is_error: true, content: JSON.stringify({ error }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1122,9 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         );
       }
 
+      const answer = answerUntilStop(input);
+      if (answer.stopped()) return input.onError(stoppedError());
+
       let streamEffectiveTools = streamNonMcpTools ?? [];
       // The flattening bridge. Reachable ONLY in explicitly configured
       // function-tools mode AND only when the request did not pin native_mcp
@@ -1200,9 +1211,15 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         inputJson: string;
       }>();
       const reportedMcpIds = new Set<string>();
+      const stop = streamStop(input.signal);
+      const endStopped = (message: unknown) => {
+        const usage = extractAnthropicUsage(message);
+        if (usage) input.onUsageData?.(usage);
+        input.onError(stoppedError());
+      };
 
       for (let step = 0; step < maxSteps; step++) {
-        input.onStepStart(step + 1);
+        answer.onStepStart(step + 1);
 
         // `streamUseNativeBeta` is the comprehensive routing:
         // beta-stream-with-container-skills OR GA-stream. Document attachments
@@ -1238,6 +1255,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           streamUseNativeBeta || streamUseBetaForDocs
             ? client.beta.messages.stream(streamBody as never)
             : client.messages.stream(streamBody as never);
+        const release = stop.follow(stream);
 
         // Track tool use blocks being built during streaming
         const pendingToolUses: Array<{
@@ -1246,6 +1264,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           inputJson: string;
         }> = [];
         let currentTool: { inputJson: string } | undefined;
+        let currentMcpId: string | undefined;
         let finalMessage: Awaited<ReturnType<typeof stream.finalMessage>>;
 
         try {
@@ -1253,6 +1272,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
             switch (event.type) {
               case "content_block_start": {
                 currentTool = undefined;
+                currentMcpId = undefined;
                 const block = event.content_block as {
                   type: string;
                   id?: string;
@@ -1274,6 +1294,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                     inputJson: "",
                   };
                   pendingMcpCalls.set(block.id, call);
+                  currentMcpId = block.id;
                   currentTool = call;
                 } else if (block.type === "mcp_tool_result" && block.tool_use_id) {
                   const id = block.tool_use_id;
@@ -1284,6 +1305,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
                   const tool = { id, name: call.name, serverLabel: call.serverLabel };
                   input.onToolCall({ ...tool, arguments: mcpArguments(call.inputJson, call.input) });
                   input.onToolResult({ ...tool, result: mcpResultText(block.content) });
+                  stop.callEnded(id);
                 }
                 break;
               }
@@ -1291,7 +1313,7 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
               case "content_block_delta": {
                 const delta = event.delta as { type: string; text?: string; partial_json?: string };
                 if (delta.type === "text_delta" && delta.text) {
-                  input.onTextDelta(delta.text);
+                  answer.onTextDelta(delta.text);
                 } else if (delta.type === "input_json_delta" && delta.partial_json) {
                   if (currentTool) currentTool.inputJson += delta.partial_json;
                 }
@@ -1299,6 +1321,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
               }
 
               case "content_block_stop":
+                if (currentMcpId) stop.callBegan(currentMcpId);
+                currentMcpId = undefined;
                 currentTool = undefined;
                 break;
             }
@@ -1307,6 +1331,8 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         } catch (error) {
           input.onError(error instanceof Error ? error : new Error("Anthropic stream failed"));
           break;
+        } finally {
+          release();
         }
 
         await writeAnthropicLogFile({
@@ -1315,7 +1341,22 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
           body: { stop_reason: finalMessage.stop_reason, content: finalMessage.content },
         });
 
-        input.onStepEnd(step + 1);
+        answer.onStepEnd(step + 1);
+
+        // The response was complete before the stop could end it. Only an open call goes on:
+        // its result comes in the next step. No tool of the caller starts any more.
+        if (answer.stopped()) {
+          const reason = finalMessage.stop_reason;
+          if (!stop.isWaiting() || step + 1 >= maxSteps || (reason !== "pause_turn" && reason !== "tool_use")) {
+            endStopped(finalMessage);
+            break;
+          }
+          messages.push({ role: "assistant", content: finalMessage.content as ContentBlockParam[] });
+          if (reason === "tool_use" && pendingToolUses.length > 0) {
+            messages.push({ role: "user", content: pendingToolUses.map((tool) => notStarted(tool.id)) });
+          }
+          continue;
+        }
 
         // A paused turn (a long web search or code execution) goes on in the next step:
         // the accumulated messages go back, and Anthropic resumes.
@@ -1375,6 +1416,10 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         // Execute tools and add results
         const toolResults: ContentBlockParam[] = [];
         for (const tu of pendingToolUses) {
+          if (answer.stopped()) {
+            toolResults.push(notStarted(tu.id));
+            continue;
+          }
           let args: Record<string, unknown> = {};
           try {
             args = JSON.parse(tu.inputJson || "{}");
@@ -1469,6 +1514,13 @@ export function createAnthropicProviderAdapter(config: AnthropicConnectionConfig
         }
 
         messages.push({ role: "user", content: toolResults });
+
+        // A stop while a tool of the caller ran: the tool is finished, and only an open call
+        // of Anthropic still goes on.
+        if (answer.stopped() && (!stop.isWaiting() || step + 1 >= maxSteps)) {
+          endStopped(finalMessage);
+          break;
+        }
       }
     },
 
